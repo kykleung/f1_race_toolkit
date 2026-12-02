@@ -22,13 +22,13 @@ Use the paths the user gave. Stop after the windows are up. The timestamp comes 
 
 ## Lap index
 
-**Index laps** reads the top-left counter from keyframes, then decodes only the short span around each change.
+Opening the window indexes laps. It reads the top-left counter from keyframes, then decodes only the short span around each change.
 
-Qualifying is a single `LAP` digit. `0` is the out-lap. A step that holds is a flying-lap start. The top-right clock separates the out-lap, the hot laps, and the in-lap.
+Qualifying is a single `LAP` digit (`0`–`5`). `0` is the out-lap. A step that holds is a flying-lap start. The top-right clock separates the out-lap, the hot laps, and the in-lap. After session time expires the tower digit can drop while the car is still flying; a long-to-short clock restart with no digit is another hot-lap start, not an in-lap. A file that opens mid-out-lap synthesises that out-lap from the first digit; the first plus-one is the hot-lap start, and when that clip also ends on a final plus-one with no further step, that last step is the in-lap. Keyframe digit steps may span up to 20 seconds.
 
-A race counter reads `LAP current / total`. The formation lap is the banner `FORMATION LAP`. The banner becomes lap 1 on the grid. Lap 1 in the index is the last frame where the five red lights are still lit. Later steps are the start/finish crossings. The same button handles both. The status line names the step in progress: keyframes, lap changes, the red lights, then lap times. Race-counter crops and digit templates live next to the qualifying ones in `f1_search_frame.py`.
+A race counter reads `LAP current / total`. The formation lap is the banner `FORMATION LAP`. The banner becomes lap 1 on the grid. Lap 1 in the index is the last frame where the five red lights are still lit. Later steps are the start/finish crossings. The last lap's time is the lap clock in the moment before that clock leaves. The next row is `cool down`, on the first frame the clock is gone, with no lap time. That is the frame after the finish line. Qualifying is a single lap digit and has no start lights, so the red-light search does not run. The status line names the step in progress: keyframes, lap changes, the red lights, cool down, then lap times. Race-counter crops and digit templates live next to the qualifying ones in `f1_search_frame.py`.
 
-The slider under those buttons scrubs the lap under the playhead, from its start through the frame before the next start. The last lap runs to the end of the video. Indexing enables the slider.
+The slider under the lap buttons scrubs the lap under the playhead, from its start through the frame before the next start. The last segment runs to the end of the video, including cool down when a race has one. The finished index enables the slider.
 
 ## Lights-out scoring
 

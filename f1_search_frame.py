@@ -38,7 +38,7 @@ LAP_DIGIT_TEMPLATE_HEIGHT = 12
 LAP_DIGIT_BIT_THRESHOLD = 0.3
 LAP_DIGIT_MATCH_MAX_DISTANCE = 4
 LAP_DIGIT_HOLD_FRAMES = 5
-LAP_DIGIT_MAX_GAP_SECONDS = 12.0
+LAP_DIGIT_MAX_GAP_SECONDS = 20.0
 LAP_REFINE_WORKERS = 4
 LAP_PTS_ORIGIN_TOLERANCE_SECONDS = 0.1
 INDEX_PROGRESS_STRIDE = 50
@@ -65,6 +65,8 @@ TIMER_DASH_HEIGHT_MAX = 8
 TIMER_LONG_LEFT_MAX = 16
 TIMER_SHORT_LEFT_MIN = 40
 TIMER_REVEAL_SECONDS = 20.0
+TIMER_CHROME_COLUMN_FRACTION = 0.75
+TIMER_SECONDARY_LINE_INK_MIN = 20
 OVERLAY_TIME_CROP_X = 1680
 OVERLAY_TIME_CROP_Y = 70
 OVERLAY_TIME_CROP_WIDTH = 220
@@ -74,6 +76,7 @@ OVERLAY_TIME_SCALE = 4
 OVERLAY_TIME_LOOKBACK_SECONDS = 0.25
 OVERLAY_TIME_LOOKAHEAD_SECONDS = 0.05
 OVERLAY_TIME_TOLERANCE_MS = 80
+OVERLAY_TIME_HOLD_MAX_MS = 10_000
 OVERLAY_TIME_OCR_LIMIT = 6
 OVERLAY_TIME_INK_MIN = 150
 OVERLAY_TIME_PATTERN = re.compile(r"^(\d):(\d{2})\.(\d{3})\d?$")
@@ -135,6 +138,34 @@ LAP_DIGIT_TEMPLATE_ROWS = {
         "........",
         "........",
     ),
+    4: (
+        "........",
+        "........",
+        "...###..",
+        "...###..",
+        "..####..",
+        "..#.##..",
+        ".##.##..",
+        ".######.",
+        ".######.",
+        ".....#..",
+        "........",
+        "........",
+    ),
+    5: (
+        "........",
+        "........",
+        "..####..",
+        ".#####..",
+        ".##.....",
+        ".#####..",
+        "..####..",
+        "....##..",
+        "..####..",
+        "..###...",
+        "........",
+        "........",
+    ),
 }
 
 RACE_COUNTER_X = 100
@@ -176,6 +207,8 @@ RED_DROP_ABSOLUTE = 0.07
 RED_DROP_HOLD_FRAMES = 2
 RACE_FORMATION_KIND = "formation"
 RACE_LAP_KIND = "lap"
+RACE_COOLDOWN_KIND = "cool down"
+RUNNING_LAP_CLOCK_STATES = frozenset({"long", "short", "mid"})
 
 RACE_DIGIT_TEMPLATE_ROWS = {
     0: (
@@ -676,7 +709,7 @@ def lap_digit_samples(raw_frames, pts_times, crop, letter_box, digit_box):
 def lap_brackets_from_digits(samples):
     """Return (previous_time, new_time, new_digit) for each plus-one step.
 
-    Each sample is (time_seconds, digit). `digit` is 0, 1, 2, 3, or None.
+    Each sample is (time_seconds, digit). `digit` is 0-5 or None.
     """
     brackets = []
     remembered_digit = None
@@ -743,10 +776,40 @@ def reference_measure(measured, actual_size, reference_size):
     return measured * reference_size / actual_size
 
 
+def strip_timer_chrome(gray):
+    """Zero full-height UI borders that otherwise blow past the glyph ink cap."""
+    ink = gray > TIMER_INK_THRESHOLD
+    cleaned = gray.copy()
+    column_height = gray.shape[0]
+    for column, count in enumerate(np.count_nonzero(ink, axis=0)):
+        if count >= column_height * TIMER_CHROME_COLUMN_FRACTION:
+            cleaned[:, column] = 0
+    if np.count_nonzero(cleaned > TIMER_INK_THRESHOLD) == 0:
+        return gray
+    return cleaned
+
+
+def primary_timer_gray(gray):
+    """Keep the live lap clock when a held previous time sits under it."""
+    cleaned = strip_timer_chrome(gray)
+    ink = cleaned > TIMER_INK_THRESHOLD
+    row_ink = np.count_nonzero(ink, axis=1)
+    if not np.any(row_ink):
+        return cleaned
+    start = int(np.argmax(row_ink > 0))
+    bottom_third = row_ink[(2 * len(row_ink)) // 3:]
+    if start <= 2 and int(bottom_third.sum()) >= TIMER_SECONDARY_LINE_INK_MIN:
+        trimmed = cleaned.copy()
+        trimmed[start + 12:] = 0
+        return trimmed
+    return cleaned
+
+
 def timer_glyph_state(gray):
     """Classify the top-right lap clock as absent, dashes, long, short, mid, or other."""
     if gray.size == 0 or gray.shape[0] == 0 or gray.shape[1] == 0:
         return "absent"
+    gray = primary_timer_gray(gray)
     ink = gray > TIMER_INK_THRESHOLD
     count = reference_measure(
         int(np.count_nonzero(ink)), gray.size, TIMER_CROP_WIDTH * TIMER_CROP_HEIGHT,
@@ -834,12 +897,17 @@ def is_flying_timer_reveal(short_time, flying_brackets):
     return False
 
 
-def in_lap_brackets(timer_samples, flying_brackets):
-    """Return spans where the lap clock restarts and the lap digit does not step.
+def digit_reading_at(digit_samples, time_seconds):
+    """Return the latest digit sample at or before time_seconds."""
+    chosen = None
+    for sample_time, digit in digit_samples:
+        if sample_time > time_seconds:
+            break
+        chosen = digit
+    return chosen
 
-    After a flying lap starts, the clock keeps the finished time for a few
-    seconds and then shows the live lap. That hand-off is not an in-lap.
-    """
+
+def long_to_short_brackets(timer_samples, flying_brackets):
     brackets = []
     previous = None
     for time_seconds, state in timer_samples:
@@ -848,6 +916,61 @@ def in_lap_brackets(timer_samples, flying_brackets):
                 brackets.append((previous[0], time_seconds))
         previous = (time_seconds, state)
     return brackets
+
+
+def in_lap_brackets(timer_samples, flying_brackets, digit_samples):
+    """Return spans where the lap clock restarts and the lap digit does not step.
+
+    After a flying lap starts, the clock keeps the finished time for a few
+    seconds and then shows the live lap. That hand-off is not an in-lap.
+    When the tower digit is already gone (session over), the same long-to-short
+    hand-off is another flying lap, not an in-lap.
+    """
+    return [
+        bracket
+        for bracket in long_to_short_brackets(timer_samples, flying_brackets)
+        if digit_reading_at(digit_samples, bracket[1]) is not None
+    ]
+
+
+def timer_hot_lap_brackets(timer_samples, flying_brackets, digit_samples):
+    """Return long-to-short restarts that continue flying after the lap digit drops."""
+    return [
+        bracket
+        for bracket in long_to_short_brackets(timer_samples, flying_brackets)
+        if digit_reading_at(digit_samples, bracket[1]) is None
+    ]
+
+
+def opening_out_lap_digit(digit_samples, garage_brackets):
+    """Return the first lap digit before any garage exit, or None.
+
+    A clip that opens mid-out-lap never shows the garage dash reveal.
+    """
+    first_garage = garage_brackets[0][1] if garage_brackets else None
+    for time_seconds, digit in digit_samples:
+        if first_garage is not None and time_seconds >= first_garage:
+            return None
+        if digit is not None:
+            return digit
+    return None
+
+
+def take_final_digit_step_as_in_lap(flying_brackets, has_opening_out_lap):
+    """When the file opened mid-out-lap, the last plus-one is the in-lap start.
+
+    Out-lap -> hot (first plus-one) -> in-lap (final plus-one). Extra hot laps in
+    between stay on the flying path.
+    """
+    if not has_opening_out_lap or len(flying_brackets) < 2:
+        return flying_brackets, []
+    return flying_brackets[:-1], [flying_brackets[-1]]
+
+
+def opening_lap_start_in_span(video_path, crop, letter_box, digit_box, opening_digit, end_seconds):
+    raw_frames, times = read_span_crop(video_path, crop, 0.0, end_seconds)
+    digits = classify_raw_frames(raw_frames, crop, letter_box, digit_box)
+    return held_lap_start_time(zip(times, digits, strict=True), opening_digit)
 
 
 def format_clock_milliseconds(total_milliseconds):
@@ -932,30 +1055,47 @@ def match_overlay_to_video(parsed_ms, video_ms):
     return None
 
 
+def _most_common_latest_milliseconds(candidates):
+    counts = {}
+    latest = {}
+    for index, milliseconds in enumerate(candidates):
+        counts[milliseconds] = counts.get(milliseconds, 0) + 1
+        latest[milliseconds] = index
+    best_count = max(counts.values())
+    if best_count >= 2:
+        return max(
+            (milliseconds for milliseconds, count in counts.items() if count == best_count),
+            key=lambda milliseconds: latest[milliseconds],
+        )
+    return candidates[-1]
+
+
 def choose_official_hot_lap_time(ocr_texts, video_ms):
     matched = []
+    held = []
+    opening = []
     for text in ocr_texts:
         first = text.strip().split()
         parsed = parse_overlay_clock(first[0]) if first else None
         hit = match_overlay_to_video(parsed, video_ms)
         if hit is not None:
             matched.append(hit)
-    if not matched:
-        return None
-    counts = {}
-    latest = {}
-    for index, milliseconds in enumerate(matched):
-        counts[milliseconds] = counts.get(milliseconds, 0) + 1
-        latest[milliseconds] = index
-    best_count = max(counts.values())
-    if best_count >= 2:
-        chosen = max(
-            (milliseconds for milliseconds, count in counts.items() if count == best_count),
-            key=lambda milliseconds: latest[milliseconds],
-        )
-    else:
-        chosen = matched[-1]
-    return format_clock_milliseconds(chosen)
+            continue
+        if parsed is None:
+            continue
+        lag = video_ms - parsed
+        if 0 <= lag <= OVERLAY_TIME_HOLD_MAX_MS:
+            held.append(parsed)
+            continue
+        if parsed > video_ms:
+            opening.append(parsed)
+    if matched:
+        return format_clock_milliseconds(_most_common_latest_milliseconds(matched))
+    if held:
+        return format_clock_milliseconds(_most_common_latest_milliseconds(held))
+    if len(opening) >= 2:
+        return format_clock_milliseconds(_most_common_latest_milliseconds(opening))
+    return None
 
 
 def classify_finished_laps(flying_starts, garage_exits, in_lap_starts):
@@ -1829,8 +1969,8 @@ def lights_search_window(events):
 
 
 def race_lap_name(kind):
-    if kind == RACE_FORMATION_KIND:
-        return RACE_FORMATION_KIND
+    if kind in (RACE_FORMATION_KIND, RACE_COOLDOWN_KIND):
+        return kind
     return f"lap {kind:>2}"
 
 
@@ -1843,7 +1983,7 @@ def race_lap_rows(events):
             if later_kind != RACE_FORMATION_KIND:
                 end = later_time
                 break
-        if kind == RACE_FORMATION_KIND or end is None:
+        if kind in (RACE_FORMATION_KIND, RACE_COOLDOWN_KIND) or end is None:
             rows.append((race_lap_name(kind), "", time_seconds, end))
             continue
         duration_ms = int(round(end * 1000)) - int(round(time_seconds * 1000))
@@ -1932,7 +2072,75 @@ def apply_official_race_times(video_path, rows, crop, progress=None):
     return updated
 
 
-def index_race_from_samples(video_path, samples, crop, timer_crop, overlay_crop, duration, progress):
+def cool_down_time(frames):
+    """Return the first held frame after the lap clock leaves.
+
+    `frames` are (time_seconds, timer_state). The clock has to have been
+    running, then stay off for LAP_DIGIT_HOLD_FRAMES.
+    """
+    seen_clock = False
+    run_length = 0
+    run_start = None
+    for time_seconds, state in frames:
+        if state in RUNNING_LAP_CLOCK_STATES:
+            seen_clock = True
+            run_length = 0
+            run_start = None
+            continue
+        if not seen_clock:
+            continue
+        if run_length == 0:
+            run_start = time_seconds
+        run_length += 1
+        if run_length >= LAP_DIGIT_HOLD_FRAMES:
+            return run_start
+    return None
+
+
+def cool_down_bracket(timer_samples, earliest):
+    """Return the span from the last running lap clock to the sample after it.
+
+    The clock has to stay gone through the end of the recording. An earlier
+    gap that the clock comes back from is not the finish.
+    """
+    last_clock = None
+    departed = None
+    for time_seconds, state in timer_samples:
+        if state in RUNNING_LAP_CLOCK_STATES:
+            last_clock = time_seconds
+            departed = None
+            continue
+        if last_clock is None or last_clock < earliest:
+            continue
+        if departed is None:
+            departed = time_seconds
+    if last_clock is None or departed is None or last_clock < earliest:
+        return None
+    if departed <= last_clock:
+        return None
+    return last_clock, departed
+
+
+def refine_cool_down(video_path, bracket, crop):
+    start, end = bracket
+    if end <= start:
+        return None
+    raw_frames, times = read_span_crop(video_path, crop, start, end)
+    states = timer_states_from_raw(raw_frames, crop)
+    return cool_down_time(zip(times, states, strict=True))
+
+
+def with_cool_down(events, cool_down_at):
+    if cool_down_at is None or not events:
+        return events
+    if cool_down_at <= events[-1][0]:
+        return events
+    return events + [(cool_down_at, RACE_COOLDOWN_KIND)]
+
+
+def index_race_from_samples(
+    video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
+):
     brackets = race_change_brackets(samples)
     jobs = [
         lambda bracket=bracket: refine_race_bracket(video_path, bracket, crop)
@@ -1945,6 +2153,13 @@ def index_race_from_samples(video_path, samples, crop, timer_crop, overlay_crop,
         for time_seconds, kind in events
         if 0 <= time_seconds <= duration
     ]
+    final_laps = [time_seconds for time_seconds, kind in events if isinstance(kind, int)]
+    if final_laps:
+        if progress is not None:
+            progress(index_progress_message(0, None, "Finding cool down"))
+        bracket = cool_down_bracket(timer_samples, final_laps[-1])
+        cool_down_at = refine_cool_down(video_path, bracket, timer_crop) if bracket else None
+        events = with_cool_down(events, cool_down_at)
     rows = race_lap_rows(events)
     rows = apply_official_race_times(video_path, rows, overlay_crop, progress)
     starts = [time_seconds for time_seconds, _kind in events]
@@ -1968,7 +2183,8 @@ def index_lap_session(video_path, progress=None):
     )
     if is_race_session(race_samples):
         return index_race_from_samples(
-            video_path, race_samples, counter_crop, timer_crop, overlay_crop, duration, progress,
+            video_path, race_samples, counter_crop, timer_crop, overlay_crop,
+            timer_samples, duration, progress,
         )
     lap_crop = counter_crop
     flying_brackets = lap_brackets_from_digits(digit_samples)
@@ -1977,7 +2193,25 @@ def index_lap_session(video_path, progress=None):
         for (time_seconds, digit), (_timer_time, state) in zip(digit_samples, timer_samples, strict=True)
     ]
     garage_brackets = garage_exit_brackets(paired)
-    in_brackets = in_lap_brackets(timer_samples, flying_brackets)
+    opening_digit = opening_out_lap_digit(digit_samples, garage_brackets)
+    flying_brackets, digit_in_brackets = take_final_digit_step_as_in_lap(
+        flying_brackets, opening_digit is not None,
+    )
+    in_brackets = in_lap_brackets(timer_samples, flying_brackets, digit_samples)
+    timer_hot_brackets = timer_hot_lap_brackets(timer_samples, flying_brackets, digit_samples)
+    opening_end = None
+    if opening_digit is not None:
+        if flying_brackets:
+            opening_end = flying_brackets[0][1]
+        elif digit_in_brackets:
+            opening_end = digit_in_brackets[0][1]
+    opening_jobs = []
+    if opening_digit is not None and opening_end is not None:
+        opening_jobs = [
+            lambda: opening_lap_start_in_span(
+                video_path, lap_crop, letter_box, digit_box, opening_digit, opening_end,
+            ),
+        ]
     flying_jobs = [
         lambda bracket=bracket: lap_start_in_bracket(
             video_path, bracket, lap_crop, letter_box, digit_box,
@@ -1990,16 +2224,44 @@ def index_lap_session(video_path, progress=None):
         )
         for bracket in garage_brackets
     ]
+    digit_in_jobs = [
+        lambda bracket=bracket: lap_start_in_bracket(
+            video_path, bracket, lap_crop, letter_box, digit_box,
+        )
+        for bracket in digit_in_brackets
+    ]
     in_jobs = [
         lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, timer_crop)
         for bracket in in_brackets
     ]
-    refined = map_refinements(flying_jobs + garage_jobs + in_jobs, progress)
+    timer_hot_jobs = [
+        lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, timer_crop)
+        for bracket in timer_hot_brackets
+    ]
+    refined = map_refinements(
+        opening_jobs + flying_jobs + garage_jobs + digit_in_jobs + in_jobs + timer_hot_jobs,
+        progress,
+    )
+    opening_count = len(opening_jobs)
     flying_count = len(flying_jobs)
     garage_count = len(garage_jobs)
-    flying_starts = kept_times(refined[:flying_count], duration)
-    garage_exits = kept_times(refined[flying_count:flying_count + garage_count], duration)
-    in_laps = kept_times(refined[flying_count + garage_count:], duration)
+    digit_in_count = len(digit_in_jobs)
+    in_count = len(in_jobs)
+    cursor = 0
+    opening_exits = kept_times(refined[cursor:cursor + opening_count], duration)
+    cursor += opening_count
+    digit_flying = kept_times(refined[cursor:cursor + flying_count], duration)
+    cursor += flying_count
+    garage_exits = kept_times(refined[cursor:cursor + garage_count], duration)
+    cursor += garage_count
+    digit_in_laps = kept_times(refined[cursor:cursor + digit_in_count], duration)
+    cursor += digit_in_count
+    in_laps = kept_times(refined[cursor:cursor + in_count], duration)
+    cursor += in_count
+    timer_flying = kept_times(refined[cursor:], duration)
+    flying_starts = kept_times(digit_flying + timer_flying, duration)
+    garage_exits = kept_times(opening_exits + garage_exits, duration)
+    in_laps = kept_times(digit_in_laps + in_laps, duration)
     entries = classify_finished_laps(flying_starts, garage_exits, in_laps)
     spans = hot_lap_spans(flying_starts, garage_exits, in_laps)
     entries = with_overlay_hot_lap_times(video_path, entries, spans, overlay_crop, progress)
@@ -2074,9 +2336,6 @@ class VideoFrameExtractor(tk.Tk):
         lap_control_frame = tk.Frame(self)
         lap_control_frame.pack(side=tk.TOP, fill=tk.X)
 
-        self.index_laps_button = tk.Button(lap_control_frame, text="Index laps", command=self.start_index_laps)
-        self.index_laps_button.pack(side=tk.LEFT)
-
         btn_prev_lap = tk.Button(lap_control_frame, text="Prev lap start", command=self.show_previous_lap_start)
         btn_prev_lap.pack(side=tk.LEFT)
 
@@ -2086,7 +2345,7 @@ class VideoFrameExtractor(tk.Tk):
         scrub_frame = tk.Frame(self)
         scrub_frame.pack(side=tk.TOP, fill=tk.X)
 
-        self.lap_scrub_label = tk.Label(scrub_frame, text="Index laps to scrub", anchor=tk.W, width=36)
+        self.lap_scrub_label = tk.Label(scrub_frame, text="Indexing laps", anchor=tk.W, width=36)
         self.lap_scrub_label.pack(side=tk.LEFT)
 
         self.lap_slider = tk.Scale(
@@ -2156,6 +2415,7 @@ class VideoFrameExtractor(tk.Tk):
         self.canvas.config(width=self.width, height=self.height)
 
         self.show_frame()
+        self.start_index_laps()
 
     def show_frame(self):
         if self.vid_cap is not None:
@@ -2230,7 +2490,7 @@ class VideoFrameExtractor(tk.Tk):
         if self.is_indexing_laps:
             return
         self.is_indexing_laps = True
-        self.index_laps_button.config(state=tk.DISABLED)
+        self.status_label.config(text="Indexing laps")
         worker = threading.Thread(target=self.index_laps_worker, daemon=True)
         worker.start()
         self.after(LAP_INDEX_POLL_MS, self.poll_lap_index)
@@ -2271,7 +2531,6 @@ class VideoFrameExtractor(tk.Tk):
         self.lap_starts = starts
         self.has_lap_index = True
         self.is_indexing_laps = False
-        self.index_laps_button.config(state=tk.NORMAL)
         self.sync_lap_slider()
         if starts:
             self.status_label.config(text=f"Indexed {len(starts)} laps")
@@ -2280,7 +2539,7 @@ class VideoFrameExtractor(tk.Tk):
 
     def fail_lap_index(self, message):
         self.is_indexing_laps = False
-        self.index_laps_button.config(state=tk.NORMAL)
+        self.lap_scrub_label.config(text="No lap index")
         messagebox.showerror("Error", message)
 
     def on_lap_slider(self, value):
@@ -2355,7 +2614,10 @@ class VideoFrameExtractor(tk.Tk):
 
     def show_lap_start(self, choose_start, missing_message):
         if not self.has_lap_index:
-            self.status_label.config(text="Index laps first")
+            if self.is_indexing_laps:
+                self.status_label.config(text="Indexing laps")
+            else:
+                self.status_label.config(text="No lap index")
             return
         if self.vid_cap is None or not self.fps:
             return

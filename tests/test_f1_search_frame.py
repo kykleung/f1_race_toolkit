@@ -123,15 +123,19 @@ def test_lap_scrub_caption_names_the_lap_and_the_offset():
 
 
 def test_lap_digit_templates_match_themselves_and_stay_apart():
-    masks = {digit: search.lap_digit_template(digit) for digit in (0, 1, 2, 3)}
+    digits = sorted(search.LAP_DIGIT_TEMPLATES)
+    masks = {digit: search.lap_digit_template(digit) for digit in digits}
     for digit, mask in masks.items():
         assert search.lap_digit_distance(mask, mask) == 0
         assert search.match_lap_digit(mask) == digit
-    for left in range(4):
-        for right in range(left + 1, 4):
-            assert search.lap_digit_distance(masks[left], masks[right]) >= 11
+    for index, left in enumerate(digits):
+        for right in digits[index + 1:]:
+            # Stay above LAP_DIGIT_MATCH_MAX_DISTANCE so neighbours do not collide.
+            assert search.lap_digit_distance(masks[left], masks[right]) > search.LAP_DIGIT_MATCH_MAX_DISTANCE
     assert search.lap_digit_distance(masks[0], masks[1]) == 31
     assert search.lap_digit_distance(masks[2], masks[3]) == 11
+    assert search.lap_digit_distance(masks[3], masks[4]) == 17
+    assert search.lap_digit_distance(masks[3], masks[5]) == 6
 
 
 def test_observed_lap_glyphs_match_their_digits():
@@ -189,6 +193,35 @@ def test_one_missed_keyframe_still_brackets_the_step():
     assert search.lap_brackets_from_digits(samples) == [(10, 20, 1)]
 
 
+def test_digit_step_survives_a_short_flicker_past_twelve_seconds():
+    samples = [(10.0, 2), (15.5, None), (23.6, 3)]
+    assert search.lap_brackets_from_digits(samples) == [(10.0, 23.6, 3)]
+
+
+def test_lap_brackets_include_steps_to_digits_four_and_five():
+    assert search.lap_brackets_from_digits([(10.0, 3), (14.6, 4)]) == [(10.0, 14.6, 4)]
+    assert search.lap_brackets_from_digits([(70.0, 4), (79.2, 5)]) == [(70.0, 79.2, 5)]
+
+
+def test_opening_out_lap_then_hot_then_digit_step_in_lap():
+    assert search.opening_out_lap_digit([(1.5, 3), (14.6, 4), (79.2, 5)], []) == 3
+    assert search.opening_out_lap_digit([(100.0, 1)], [(0.0, 95.0)]) is None
+    flying = [(10.0, 14.6, 4), (70.0, 79.2, 5)]
+    remaining, in_lap = search.take_final_digit_step_as_in_lap(flying, True)
+    assert remaining == [(10.0, 14.6, 4)]
+    assert in_lap == [(70.0, 79.2, 5)]
+    assert search.take_final_digit_step_as_in_lap(flying, False) == (flying, [])
+    assert search.take_final_digit_step_as_in_lap([(10.0, 14.6, 4)], True) == (
+        [(10.0, 14.6, 4)], [],
+    )
+    entries = search.classify_finished_laps([14.615], [1.535], [79.229])
+    assert entries == [
+        ("out lap", 1.535),
+        ("1:04.614", 14.615),
+        ("in lap", 79.229),
+    ]
+
+
 def test_five_frame_hold_returns_the_first_frame_of_the_run():
     frames = [(0.0, 1), (0.1, 2), (0.2, 2), (0.3, 2), (0.4, 2)]
     assert search.held_lap_start_time(frames, 2) is None
@@ -237,6 +270,19 @@ def test_timer_glyph_states():
     assert search.timer_glyph_state(np.full_like(blank_timer(), 255)) == "other"
 
 
+def test_timer_glyph_ignores_full_height_chrome_and_a_lower_held_time():
+    dual = blank_timer()
+    dual[2:4, 10:28] = 255
+    dual[5:7, 10:14] = 255
+    dual[5:7, 24:28] = 255
+    dual[8:10, 10:28] = 255
+    dual[11:13, 10:28] = 255
+    dual[14:17, 5:80] = 220
+    dual[:, -6:] = 255
+    assert int(np.count_nonzero(dual > search.TIMER_INK_THRESHOLD)) > search.TIMER_GLYPH_INK_MAX
+    assert search.timer_glyph_state(dual) == "long"
+
+
 def test_garage_exit_brackets_ignore_short_gaps_and_a_running_clock():
     samples = [
         (93.594, None, "absent"),
@@ -261,10 +307,51 @@ def test_in_lap_brackets_skip_the_flying_lap_clock_reveal():
         (451.451, "long"),
         (456.957, "short"),
     ]
+    digits = [(368.868, 3), (374.374, 3), (451.451, 3), (456.957, 3)]
     assert search.is_flying_timer_reveal(374.374, flying) is True
     assert search.is_flying_timer_reveal(456.957, flying) is False
-    assert search.in_lap_brackets(samples, flying) == [(451.451, 456.957)]
-    assert search.in_lap_brackets([(90.0, "dashes"), (99.0, "short")], flying) == []
+    assert search.in_lap_brackets(samples, flying, digits) == [(451.451, 456.957)]
+    assert search.in_lap_brackets([(90.0, "dashes"), (99.0, "short")], flying, digits) == []
+
+
+def test_timer_restart_without_lap_digit_is_a_hot_lap_not_an_in_lap():
+    flying = [(2642.64, 2656.24, 3)]
+    timer_samples = [
+        (2708.0, "long"),
+        (2727.625, "short"),
+        (2785.0, "long"),
+        (2807.138, "short"),
+        (2862.0, "long"),
+        (2872.403, "short"),
+    ]
+    digits = [
+        (2708.0, 3),
+        (2725.0, None),
+        (2727.625, None),
+        (2807.138, None),
+        (2872.403, None),
+    ]
+    assert search.in_lap_brackets(timer_samples, flying, digits) == []
+    assert search.timer_hot_lap_brackets(timer_samples, flying, digits) == [
+        (2708.0, 2727.625),
+        (2785.0, 2807.138),
+        (2862.0, 2872.403),
+    ]
+    entries = search.classify_finished_laps(
+        [2645.426, 2727.625, 2807.138, 2872.403], [2560.358], [],
+    )
+    assert entries == [
+        ("out lap", 2560.358),
+        ("1:22.199", 2645.426),
+        ("1:19.513", 2727.625),
+        ("1:05.265", 2807.138),
+    ]
+    report = search.format_lap_report(entries)
+    assert report[-1] == (
+        f"{search.FASTEST_HOT_LAP_COLOUR}"
+        f"hot lap  1:05.265  46:47.138 (2807.138)"
+        f"{search.ANSI_RESET}"
+    )
 
 
 def test_timer_restart_needs_a_five_frame_hold_after_a_long_clock():
@@ -299,6 +386,12 @@ def test_overlay_clock_replaces_a_near_video_gap_and_repairs_a_three():
     ) == "1:15.840"
     assert search.choose_official_hot_lap_time(["1:54.013", "1:54.013"], 94_011) == "1:34.013"
     assert search.choose_official_hot_lap_time(["0.053", ""], video_ms) is None
+    assert search.choose_official_hot_lap_time(
+        ["1:17.192", "1:17.192", "0.016"], 82_199,
+    ) == "1:17.192"
+    assert search.choose_official_hot_lap_time(
+        ["1:40.964", "1:40.964", "0.016"], 13_115,
+    ) == "1:40.964"
 
 
 def coloured(line):
@@ -590,3 +683,45 @@ def test_race_lap_report_lines_up_the_formation_lap_and_colours_the_fastest():
     )
     assert report[1] == visible(report[1])
     assert report[2] == coloured(visible(report[2]))
+
+
+def test_cool_down_bracket_is_the_clock_that_does_not_come_back():
+    samples = [
+        (10.0, "long"),
+        (20.0, "absent"),
+        (30.0, "short"),
+        (90.0, "long"),
+        (98.0, "other"),
+        (110.0, "absent"),
+    ]
+    assert search.cool_down_bracket(samples, earliest=40.0) == (90.0, 98.0)
+    assert search.cool_down_bracket(samples, earliest=100.0) is None
+    assert search.cool_down_bracket([(1.0, "long"), (2.0, "mid")], earliest=0.0) is None
+
+
+def test_cool_down_time_is_the_first_frame_the_lap_clock_stays_gone():
+    frames = [(0.0, "long")]
+    frames.extend((0.1 + index / 50, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES - 1))
+    frames.append((0.2, "other"))
+    assert search.cool_down_time(frames) == 0.1
+    assert search.cool_down_time([("0", "absent")] * 6) is None
+    flickering = [(0.0, "long"), (0.1, "absent"), (0.2, "long")]
+    flickering.extend((0.3 + index / 50, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES))
+    assert search.cool_down_time(flickering) == 0.3
+
+
+def test_last_race_lap_ends_at_cool_down_with_no_time_of_its_own():
+    events = [
+        (10.0, "formation"),
+        (20.0, 1),
+        (95.5, 2),
+        (172.0, "cool down"),
+    ]
+    rows = search.race_lap_rows(events)
+    assert rows[-2][:3] == ("lap  2", "1:16.500", 95.5)
+    assert rows[-1] == ("cool down", "", 172.0, None)
+    assert search.with_cool_down(events[:-1], 172.0) == events
+    assert search.with_cool_down(events[:-1], 90.0) == events[:-1]
+    report = [visible(line) for line in search.format_race_lap_report(rows)]
+    assert report[-1].startswith("cool down")
+    assert "1:16.500" in report[-2]
