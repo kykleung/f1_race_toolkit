@@ -28,8 +28,9 @@ PLOT_HEIGHT_INCHES = 6.0
 PLOT_DPI = 150
 PLOT_Y_MARGIN = 0.08
 PLOT_Y_PAD_SECONDS = 0.4
+PIT_Y_PAD_SECONDS = 2.0
 Y_BREAK_MIN_GAP_SECONDS = 2.0
-BROKEN_AXIS_HEIGHT_RATIOS = (1, 3)
+BROKEN_AXIS_HEIGHT_RATIOS = (1.5, 3)
 BROKEN_AXIS_HSPACE = 0.06
 AXIS_BREAK_DIAGONAL_SIZE = 0.012
 LAP_MARKER_SIZE = 5.0
@@ -163,8 +164,8 @@ def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
     return YAxisBreak(
         race_low=race_low - PLOT_Y_PAD_SECONDS,
         race_high=race_high + PLOT_Y_PAD_SECONDS,
-        pit_low=pit_low - PLOT_Y_PAD_SECONDS,
-        pit_high=pit_high + PLOT_Y_PAD_SECONDS,
+        pit_low=pit_low - PIT_Y_PAD_SECONDS,
+        pit_high=pit_high + PIT_Y_PAD_SECONDS,
     )
 
 

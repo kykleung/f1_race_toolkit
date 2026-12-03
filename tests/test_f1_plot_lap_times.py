@@ -108,7 +108,7 @@ def test_y_axis_break_separates_pit_times_from_race_pace():
     axis_break = plotter.y_axis_break([jackey])
     assert axis_break is not None
     assert axis_break.race_high < axis_break.pit_low
-    assert axis_break.pit_low == pytest.approx(96.2 - plotter.PLOT_Y_PAD_SECONDS)
+    assert axis_break.pit_low == pytest.approx(96.2 - plotter.PIT_Y_PAD_SECONDS)
 
 
 def test_y_axis_break_is_absent_without_pit_laps():
