@@ -6,7 +6,7 @@ import re
 import statistics
 import subprocess
 import sys
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from matplotlib import gridspec
 from matplotlib.figure import Figure
@@ -37,13 +37,19 @@ LAP_MARKER_SIZE = 5.0
 PIT_MARKER_SIZE = 8.0
 PIT_MARKER_EDGE_WIDTH = 1.5
 PIT_MARKER_ZORDER = 4
-PIT_ANNOTATION_TEXT = "PIT"
+PIT_IN_MARKER = "D"
+PIT_OUT_MARKER = "s"
+PIT_IN_ANNOTATION = "PIT IN"
+PIT_OUT_ANNOTATION = "PIT OUT"
 PIT_ANNOTATION_OFFSET_PT = 7
 PIT_ANNOTATION_FONT_SIZE = 8
 PIT_LEGEND_COLOUR = "black"
-PIT_LEGEND_LABEL = "Pit-in lap"
+PIT_IN_LEGEND_LABEL = "Pit-in lap"
+PIT_OUT_LEGEND_LABEL = "Pit-out lap"
 GRID_ALPHA = 0.35
 PLOT_TITLE = "Race Lap Times"
+
+PitRole = Literal["in", "out"]
 
 
 class YAxisBreak(NamedTuple):
@@ -57,7 +63,11 @@ class YAxisBreak(NamedTuple):
 class TimedLap:
     lap_number: int
     time_seconds: float
-    is_pit_in: bool
+    pit_role: PitRole | None
+
+    @property
+    def is_pit_stop(self) -> bool:
+        return self.pit_role is not None
 
 
 @dataclass(frozen=True)
@@ -75,12 +85,16 @@ def parse_race_lap_number(name: str) -> int | None:
     return int(match.group(1))
 
 
-def is_pit_in_of_slow_run(is_slow: bool, was_slow: bool) -> bool:
-    """A stop slows the in lap and the out lap; only the first counts."""
-    return is_slow and not was_slow
+def pit_role_for_slow_lap(is_slow: bool, was_slow: bool) -> PitRole | None:
+    """First slow lap of a run is the in-lap; later slow laps in that run are out-laps."""
+    if not is_slow:
+        return None
+    if was_slow:
+        return "out"
+    return "in"
 
 
-def flag_pit_in_laps(
+def flag_pit_laps(
     timed_laps: Sequence[tuple[int, float]],
     threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> tuple[TimedLap, ...]:
@@ -90,14 +104,21 @@ def flag_pit_in_laps(
         cutoff = float("inf")
     else:
         cutoff = statistics.median(time_seconds for _lap_number, time_seconds in timed_laps) + threshold_seconds
-    flagged = []
+    roles: list[PitRole | None] = []
     was_slow = False
-    for lap_number, time_seconds in timed_laps:
+    for _lap_number, time_seconds in timed_laps:
         is_slow = time_seconds >= cutoff
-        is_pit_in = is_pit_in_of_slow_run(is_slow, was_slow)
-        flagged.append(TimedLap(lap_number=lap_number, time_seconds=time_seconds, is_pit_in=is_pit_in))
+        roles.append(pit_role_for_slow_lap(is_slow, was_slow))
         was_slow = is_slow
-    return tuple(flagged)
+    # The lap after a pit-in is the out-lap even when it has already cooled back under the
+    # slow threshold, so both stop laps stay labelled.
+    for index, role in enumerate(roles):
+        if role == "in" and index + 1 < len(roles) and roles[index + 1] is None:
+            roles[index + 1] = "out"
+    return tuple(
+        TimedLap(lap_number=lap_number, time_seconds=time_seconds, pit_role=role)
+        for (lap_number, time_seconds), role in zip(timed_laps, roles, strict=True)
+    )
 
 
 def series_from_race_rows(
@@ -115,7 +136,7 @@ def series_from_race_rows(
         raw_laps.append((lap_number, time_seconds))
     if not raw_laps:
         raise ValueError(f"No timed race laps found for {label}")
-    return DriverSeries(label=label, laps=flag_pit_in_laps(raw_laps, pit_threshold_seconds))
+    return DriverSeries(label=label, laps=flag_pit_laps(raw_laps, pit_threshold_seconds))
 
 
 def format_axis_lap_time(seconds: float, _position: object = None) -> str:
@@ -150,23 +171,99 @@ def require_paths_exist(video_paths: Sequence[str | Path], output_path: str | Pa
 
 
 def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
-    """Return race and pit y-limits when pit times sit clearly above race pace."""
-    race_times = [lap.time_seconds for series in series_list for lap in series.laps if not lap.is_pit_in]
-    pit_times = [lap.time_seconds for series in series_list for lap in series.laps if lap.is_pit_in]
-    if not race_times or not pit_times:
+    """Return race and pit y-limits when elevated pit times sit clearly above race pace."""
+    race_times = [lap.time_seconds for series in series_list for lap in series.laps if lap.pit_role is None]
+    if not race_times:
         return None
     race_low = min(race_times)
     race_high = max(race_times)
-    pit_low = min(pit_times)
-    pit_high = max(pit_times)
-    if pit_low < race_high + Y_BREAK_MIN_GAP_SECONDS:
+    elevated_pit_times = [
+        lap.time_seconds
+        for series in series_list
+        for lap in series.laps
+        if lap.is_pit_stop and lap.time_seconds >= race_high + Y_BREAK_MIN_GAP_SECONDS
+    ]
+    if not elevated_pit_times:
         return None
+    pit_low = min(elevated_pit_times)
+    pit_high = max(elevated_pit_times)
     return YAxisBreak(
         race_low=race_low - PLOT_Y_PAD_SECONDS,
         race_high=race_high + PLOT_Y_PAD_SECONDS,
         pit_low=pit_low - PIT_Y_PAD_SECONDS,
         pit_high=pit_high + PIT_Y_PAD_SECONDS,
     )
+
+
+def _paired_pit_in_lap(series: DriverSeries, out_lap: TimedLap) -> TimedLap | None:
+    previous: TimedLap | None = None
+    for lap in series.laps:
+        if lap.lap_number == out_lap.lap_number:
+            return previous if previous is not None and previous.pit_role == "in" else None
+        if lap.pit_role == "in":
+            previous = lap
+        elif lap.pit_role != "out":
+            previous = None
+    return None
+
+
+def pit_marker_display_seconds(
+    lap: TimedLap,
+    series: DriverSeries,
+    axis_break: YAxisBreak | None,
+) -> float:
+    """Y for pit markers. Race-pace out-laps share the paired in-lap height on a broken axis."""
+    if axis_break is None:
+        return lap.time_seconds
+    if axis_break.pit_low <= lap.time_seconds <= axis_break.pit_high:
+        return lap.time_seconds
+    if lap.pit_role == "out":
+        paired_in = _paired_pit_in_lap(series, lap)
+        if paired_in is not None:
+            return paired_in.time_seconds
+    return axis_break.pit_low
+
+
+def _plot_pit_markers(
+    ax,
+    series: DriverSeries,
+    series_colour: str,
+    *,
+    annotate: bool,
+    axis_break: YAxisBreak | None = None,
+) -> None:
+    for role, marker, annotation in (
+        ("in", PIT_IN_MARKER, PIT_IN_ANNOTATION),
+        ("out", PIT_OUT_MARKER, PIT_OUT_ANNOTATION),
+    ):
+        pit_laps = [lap for lap in series.laps if lap.pit_role == role]
+        if not pit_laps:
+            continue
+        display_times = [pit_marker_display_seconds(lap, series, axis_break) for lap in pit_laps]
+        ax.plot(
+            [lap.lap_number for lap in pit_laps],
+            display_times,
+            linestyle="None",
+            marker=marker,
+            markersize=PIT_MARKER_SIZE,
+            color=series_colour,
+            markerfacecolor="white",
+            markeredgecolor=series_colour,
+            markeredgewidth=PIT_MARKER_EDGE_WIDTH,
+            zorder=PIT_MARKER_ZORDER,
+        )
+        if annotate:
+            for lap, display_y in zip(pit_laps, display_times, strict=True):
+                ax.annotate(
+                    annotation,
+                    xy=(lap.lap_number, display_y),
+                    xytext=(0, PIT_ANNOTATION_OFFSET_PT),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=PIT_ANNOTATION_FONT_SIZE,
+                    color=series_colour,
+                )
 
 
 def _plot_driver_series(
@@ -176,6 +273,7 @@ def _plot_driver_series(
     with_label: bool,
     annotate_pits: bool,
     colour: str | None = None,
+    axis_break: YAxisBreak | None = None,
 ) -> str:
     lap_numbers = [lap.lap_number for lap in series.laps]
     times = [lap.time_seconds for lap in series.laps]
@@ -185,33 +283,14 @@ def _plot_driver_series(
         plot_kwargs["color"] = colour
     line = ax.plot(lap_numbers, times, **plot_kwargs)[0]
     series_colour = line.get_color()
-
-    pit_laps = [lap for lap in series.laps if lap.is_pit_in]
-    if pit_laps:
-        ax.plot(
-            [lap.lap_number for lap in pit_laps],
-            [lap.time_seconds for lap in pit_laps],
-            linestyle="None",
-            marker="D",
-            markersize=PIT_MARKER_SIZE,
-            color=series_colour,
-            markerfacecolor="white",
-            markeredgecolor=series_colour,
-            markeredgewidth=PIT_MARKER_EDGE_WIDTH,
-            zorder=PIT_MARKER_ZORDER,
+    if annotate_pits:
+        _plot_pit_markers(
+            ax,
+            series,
+            series_colour,
+            annotate=True,
+            axis_break=axis_break,
         )
-        if annotate_pits:
-            for lap in pit_laps:
-                ax.annotate(
-                    PIT_ANNOTATION_TEXT,
-                    xy=(lap.lap_number, lap.time_seconds),
-                    xytext=(0, PIT_ANNOTATION_OFFSET_PT),
-                    textcoords="offset points",
-                    ha="center",
-                    va="bottom",
-                    fontsize=PIT_ANNOTATION_FONT_SIZE,
-                    color=series_colour,
-                )
     return series_colour
 
 
@@ -225,7 +304,7 @@ def _style_lap_axis(ax, *, show_xlabel: bool) -> None:
         ax.tick_params(labelbottom=False)
 
 
-def _add_pit_legend(ax, has_pit_in: bool) -> None:
+def _add_pit_legend(ax, has_pit_in: bool, has_pit_out: bool) -> None:
     handles, labels = ax.get_legend_handles_labels()
     if has_pit_in:
         handles.append(
@@ -233,15 +312,30 @@ def _add_pit_legend(ax, has_pit_in: bool) -> None:
                 [],
                 [],
                 linestyle="None",
-                marker="D",
+                marker=PIT_IN_MARKER,
                 markersize=PIT_MARKER_SIZE,
                 markerfacecolor="white",
                 markeredgecolor=PIT_LEGEND_COLOUR,
                 markeredgewidth=PIT_MARKER_EDGE_WIDTH,
-                label=PIT_LEGEND_LABEL,
+                label=PIT_IN_LEGEND_LABEL,
             )
         )
-        labels.append(PIT_LEGEND_LABEL)
+        labels.append(PIT_IN_LEGEND_LABEL)
+    if has_pit_out:
+        handles.append(
+            Line2D(
+                [],
+                [],
+                linestyle="None",
+                marker=PIT_OUT_MARKER,
+                markersize=PIT_MARKER_SIZE,
+                markerfacecolor="white",
+                markeredgecolor=PIT_LEGEND_COLOUR,
+                markeredgewidth=PIT_MARKER_EDGE_WIDTH,
+                label=PIT_OUT_LEGEND_LABEL,
+            )
+        )
+        labels.append(PIT_OUT_LEGEND_LABEL)
     ax.legend(handles=handles, labels=labels)
 
 
@@ -268,7 +362,8 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     figure = Figure(figsize=(PLOT_WIDTH_INCHES, PLOT_HEIGHT_INCHES), dpi=PLOT_DPI)
     axis_break = y_axis_break(series_list)
 
-    has_pit_in = any(lap.is_pit_in for series in series_list for lap in series.laps)
+    has_pit_in = any(lap.pit_role == "in" for series in series_list for lap in series.laps)
+    has_pit_out = any(lap.pit_role == "out" for series in series_list for lap in series.laps)
     if axis_break is None:
         ax = figure.add_subplot(1, 1, 1)
         for series in series_list:
@@ -277,7 +372,7 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
         ax.set_ylabel("Lap time")
         _style_lap_axis(ax, show_xlabel=True)
         ax.margins(y=PLOT_Y_MARGIN)
-        _add_pit_legend(ax, has_pit_in)
+        _add_pit_legend(ax, has_pit_in, has_pit_out)
         figure.tight_layout()
         return figure
 
@@ -285,8 +380,20 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     ax_top = figure.add_subplot(grid[0])
     ax_bottom = figure.add_subplot(grid[1], sharex=ax_top)
     for series in series_list:
-        colour = _plot_driver_series(ax_bottom, series, with_label=True, annotate_pits=False)
-        _plot_driver_series(ax_top, series, with_label=False, annotate_pits=True, colour=colour)
+        colour = _plot_driver_series(
+            ax_bottom,
+            series,
+            with_label=True,
+            annotate_pits=False,
+        )
+        _plot_driver_series(
+            ax_top,
+            series,
+            with_label=False,
+            annotate_pits=True,
+            colour=colour,
+            axis_break=axis_break,
+        )
 
     ax_top.set_ylim(axis_break.pit_low, axis_break.pit_high)
     ax_bottom.set_ylim(axis_break.race_low, axis_break.race_high)
@@ -299,7 +406,7 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     ax_top.tick_params(bottom=False)
     ax_bottom.xaxis.tick_bottom()
     _draw_axis_break_marks(ax_top, ax_bottom)
-    _add_pit_legend(ax_bottom, has_pit_in)
+    _add_pit_legend(ax_bottom, has_pit_in, has_pit_out)
     figure.subplots_adjust(hspace=BROKEN_AXIS_HSPACE, top=0.9, left=0.1)
     return figure
 
@@ -353,7 +460,7 @@ def main():
         "--pit-threshold",
         type=float,
         default=PIT_IN_THRESHOLD_SECONDS,
-        help="Seconds slower than median lap time to mark a pit-in lap (default: %(default)s).",
+        help="Seconds slower than median lap time to mark a pit stop (default: %(default)s).",
     )
     args = parser.parse_args()
     try:
