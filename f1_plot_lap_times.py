@@ -6,7 +6,9 @@ import re
 import statistics
 import subprocess
 import sys
+from typing import NamedTuple
 
+from matplotlib import gridspec
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter, MaxNLocator
@@ -24,7 +26,12 @@ RACE_LAP_NAME_PATTERN = re.compile(r"^lap\s+(\d+)$")
 PLOT_WIDTH_INCHES = 12.0
 PLOT_HEIGHT_INCHES = 6.0
 PLOT_DPI = 150
-PLOT_Y_MARGIN = 0.12
+PLOT_Y_MARGIN = 0.08
+PLOT_Y_PAD_SECONDS = 0.4
+Y_BREAK_MIN_GAP_SECONDS = 2.0
+BROKEN_AXIS_HEIGHT_RATIOS = (1, 3)
+BROKEN_AXIS_HSPACE = 0.06
+AXIS_BREAK_DIAGONAL_SIZE = 0.012
 LAP_MARKER_SIZE = 5.0
 PIT_MARKER_SIZE = 8.0
 PIT_MARKER_EDGE_WIDTH = 1.5
@@ -36,6 +43,13 @@ PIT_LEGEND_COLOUR = "black"
 PIT_LEGEND_LABEL = "Pit-in lap"
 GRID_ALPHA = 0.35
 PLOT_TITLE = "Race Lap Times"
+
+
+class YAxisBreak(NamedTuple):
+    race_low: float
+    race_high: float
+    pit_low: float
+    pit_high: float
 
 
 @dataclass(frozen=True)
@@ -134,10 +148,41 @@ def require_paths_exist(video_paths: Sequence[str | Path], output_path: str | Pa
         raise ValueError(f"Output directory {output_directory} does not exist")
 
 
-def _plot_driver_series(ax, series: DriverSeries) -> bool:
+def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
+    """Return race and pit y-limits when pit times sit clearly above race pace."""
+    race_times = [lap.time_seconds for series in series_list for lap in series.laps if not lap.is_pit_in]
+    pit_times = [lap.time_seconds for series in series_list for lap in series.laps if lap.is_pit_in]
+    if not race_times or not pit_times:
+        return None
+    race_low = min(race_times)
+    race_high = max(race_times)
+    pit_low = min(pit_times)
+    pit_high = max(pit_times)
+    if pit_low < race_high + Y_BREAK_MIN_GAP_SECONDS:
+        return None
+    return YAxisBreak(
+        race_low=race_low - PLOT_Y_PAD_SECONDS,
+        race_high=race_high + PLOT_Y_PAD_SECONDS,
+        pit_low=pit_low - PLOT_Y_PAD_SECONDS,
+        pit_high=pit_high + PLOT_Y_PAD_SECONDS,
+    )
+
+
+def _plot_driver_series(
+    ax,
+    series: DriverSeries,
+    *,
+    with_label: bool,
+    annotate_pits: bool,
+    colour: str | None = None,
+) -> str:
     lap_numbers = [lap.lap_number for lap in series.laps]
     times = [lap.time_seconds for lap in series.laps]
-    line = ax.plot(lap_numbers, times, marker="o", markersize=LAP_MARKER_SIZE, label=series.label)[0]
+    label = series.label if with_label else None
+    plot_kwargs = {"marker": "o", "markersize": LAP_MARKER_SIZE, "label": label}
+    if colour is not None:
+        plot_kwargs["color"] = colour
+    line = ax.plot(lap_numbers, times, **plot_kwargs)[0]
     series_colour = line.get_color()
 
     pit_laps = [lap for lap in series.laps if lap.is_pit_in]
@@ -154,39 +199,32 @@ def _plot_driver_series(ax, series: DriverSeries) -> bool:
             markeredgewidth=PIT_MARKER_EDGE_WIDTH,
             zorder=PIT_MARKER_ZORDER,
         )
-        for lap in pit_laps:
-            ax.annotate(
-                PIT_ANNOTATION_TEXT,
-                xy=(lap.lap_number, lap.time_seconds),
-                xytext=(0, PIT_ANNOTATION_OFFSET_PT),
-                textcoords="offset points",
-                ha="center",
-                va="bottom",
-                fontsize=PIT_ANNOTATION_FONT_SIZE,
-                color=series_colour,
-            )
-    return bool(pit_laps)
+        if annotate_pits:
+            for lap in pit_laps:
+                ax.annotate(
+                    PIT_ANNOTATION_TEXT,
+                    xy=(lap.lap_number, lap.time_seconds),
+                    xytext=(0, PIT_ANNOTATION_OFFSET_PT),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=PIT_ANNOTATION_FONT_SIZE,
+                    color=series_colour,
+                )
+    return series_colour
 
 
-def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
-    if not series_list:
-        raise ValueError("At least one DriverSeries is required to build a plot.")
-    figure = Figure(figsize=(PLOT_WIDTH_INCHES, PLOT_HEIGHT_INCHES), dpi=PLOT_DPI)
-    ax = figure.add_subplot(1, 1, 1)
-
-    has_pit_in = False
-    for series in series_list:
-        if _plot_driver_series(ax, series):
-            has_pit_in = True
-
-    ax.set_title(PLOT_TITLE)
-    ax.set_xlabel("Lap")
-    ax.set_ylabel("Lap time")
+def _style_lap_axis(ax, *, show_xlabel: bool) -> None:
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.yaxis.set_major_formatter(FuncFormatter(format_axis_lap_time))
-    ax.margins(y=PLOT_Y_MARGIN)
     ax.grid(True, linestyle=":", alpha=GRID_ALPHA)
+    if show_xlabel:
+        ax.set_xlabel("Lap")
+    else:
+        ax.tick_params(labelbottom=False)
 
+
+def _add_pit_legend(ax, has_pit_in: bool) -> None:
     handles, labels = ax.get_legend_handles_labels()
     if has_pit_in:
         handles.append(
@@ -204,7 +242,64 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
         )
         labels.append(PIT_LEGEND_LABEL)
     ax.legend(handles=handles, labels=labels)
-    figure.tight_layout()
+
+
+def _draw_axis_break_marks(ax_top, ax_bottom) -> None:
+    kwargs = dict(transform=ax_top.transAxes, color="k", clip_on=False, linewidth=0.8)
+    ax_top.plot((-AXIS_BREAK_DIAGONAL_SIZE, AXIS_BREAK_DIAGONAL_SIZE), (-AXIS_BREAK_DIAGONAL_SIZE, AXIS_BREAK_DIAGONAL_SIZE), **kwargs)
+    ax_top.plot(
+        (1 - AXIS_BREAK_DIAGONAL_SIZE, 1 + AXIS_BREAK_DIAGONAL_SIZE),
+        (-AXIS_BREAK_DIAGONAL_SIZE, AXIS_BREAK_DIAGONAL_SIZE),
+        **kwargs,
+    )
+    kwargs = dict(transform=ax_bottom.transAxes, color="k", clip_on=False, linewidth=0.8)
+    ax_bottom.plot((-AXIS_BREAK_DIAGONAL_SIZE, AXIS_BREAK_DIAGONAL_SIZE), (1 - AXIS_BREAK_DIAGONAL_SIZE, 1 + AXIS_BREAK_DIAGONAL_SIZE), **kwargs)
+    ax_bottom.plot(
+        (1 - AXIS_BREAK_DIAGONAL_SIZE, 1 + AXIS_BREAK_DIAGONAL_SIZE),
+        (1 - AXIS_BREAK_DIAGONAL_SIZE, 1 + AXIS_BREAK_DIAGONAL_SIZE),
+        **kwargs,
+    )
+
+
+def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
+    if not series_list:
+        raise ValueError("At least one DriverSeries is required to build a plot.")
+    figure = Figure(figsize=(PLOT_WIDTH_INCHES, PLOT_HEIGHT_INCHES), dpi=PLOT_DPI)
+    axis_break = y_axis_break(series_list)
+
+    has_pit_in = any(lap.is_pit_in for series in series_list for lap in series.laps)
+    if axis_break is None:
+        ax = figure.add_subplot(1, 1, 1)
+        for series in series_list:
+            _plot_driver_series(ax, series, with_label=True, annotate_pits=True)
+        ax.set_title(PLOT_TITLE)
+        ax.set_ylabel("Lap time")
+        _style_lap_axis(ax, show_xlabel=True)
+        ax.margins(y=PLOT_Y_MARGIN)
+        _add_pit_legend(ax, has_pit_in)
+        figure.tight_layout()
+        return figure
+
+    grid = gridspec.GridSpec(2, 1, height_ratios=BROKEN_AXIS_HEIGHT_RATIOS, hspace=BROKEN_AXIS_HSPACE)
+    ax_top = figure.add_subplot(grid[0])
+    ax_bottom = figure.add_subplot(grid[1], sharex=ax_top)
+    for series in series_list:
+        colour = _plot_driver_series(ax_bottom, series, with_label=True, annotate_pits=False)
+        _plot_driver_series(ax_top, series, with_label=False, annotate_pits=True, colour=colour)
+
+    ax_top.set_ylim(axis_break.pit_low, axis_break.pit_high)
+    ax_bottom.set_ylim(axis_break.race_low, axis_break.race_high)
+    ax_top.set_title(PLOT_TITLE)
+    ax_bottom.set_ylabel("Lap time")
+    _style_lap_axis(ax_top, show_xlabel=False)
+    _style_lap_axis(ax_bottom, show_xlabel=True)
+    ax_top.spines["bottom"].set_visible(False)
+    ax_bottom.spines["top"].set_visible(False)
+    ax_top.tick_params(bottom=False)
+    ax_bottom.xaxis.tick_bottom()
+    _draw_axis_break_marks(ax_top, ax_bottom)
+    _add_pit_legend(ax_bottom, has_pit_in)
+    figure.subplots_adjust(hspace=BROKEN_AXIS_HSPACE)
     return figure
 
 

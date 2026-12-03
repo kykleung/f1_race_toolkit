@@ -103,6 +103,24 @@ def test_default_output_path_places_png_next_to_first_input():
         plotter.default_output_path([])
 
 
+def test_y_axis_break_separates_pit_times_from_race_pace():
+    jackey = plotter.series_from_race_rows("jackey", sample_race_rows())
+    axis_break = plotter.y_axis_break([jackey])
+    assert axis_break is not None
+    assert axis_break.race_high < axis_break.pit_low
+    assert axis_break.pit_low == pytest.approx(96.2 - plotter.PLOT_Y_PAD_SECONDS)
+
+
+def test_y_axis_break_is_absent_without_pit_laps():
+    clean_rows = [
+        search.RaceLapRow("lap  1", "1:18.000", 10.0, 88.0),
+        search.RaceLapRow("lap  2", "1:17.500", 88.0, 165.5),
+        search.RaceLapRow("lap  3", "1:17.200", 165.5, 242.7),
+    ]
+    series = plotter.series_from_race_rows("clean", clean_rows)
+    assert plotter.y_axis_break([series]) is None
+
+
 def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     jackey = plotter.series_from_race_rows("jackey", sample_race_rows())
     keith_rows = [
@@ -115,12 +133,14 @@ def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     keith = plotter.series_from_race_rows("keith", keith_rows)
 
     figure = plotter.build_lap_time_figure([jackey, keith])
-    ax = figure.axes[0]
-    legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert len(figure.axes) == 2
+    ax_top, ax_bottom = figure.axes
+    assert ax_top.get_ylim()[0] > ax_bottom.get_ylim()[1]
+    legend_labels = [text.get_text() for text in ax_bottom.get_legend().get_texts()]
     assert "jackey" in legend_labels
     assert "keith" in legend_labels
     assert plotter.PIT_LEGEND_LABEL in legend_labels
-    pit_annotations = [text.get_text() for text in ax.texts]
+    pit_annotations = [text.get_text() for text in ax_top.texts]
     assert pit_annotations == [plotter.PIT_ANNOTATION_TEXT]
 
 
@@ -132,6 +152,7 @@ def test_build_lap_time_figure_omits_pit_legend_when_no_pit_laps():
     ]
     series = plotter.series_from_race_rows("clean", clean_rows)
     figure = plotter.build_lap_time_figure([series])
+    assert len(figure.axes) == 1
     ax = figure.axes[0]
     legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
     assert legend_labels == ["clean"]
