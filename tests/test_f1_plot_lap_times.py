@@ -1,0 +1,249 @@
+from pathlib import Path
+
+import pytest
+
+import f1_plot_lap_times as plotter
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def sample_race_rows():
+    return [
+        ("formation", "", 120.0, 240.0),
+        ("lap  1", "1:22.500", 240.0, 322.5),
+        ("lap  2", "1:17.400", 322.5, 399.9),
+        ("lap  3", "1:17.100", 399.9, 477.0),
+        ("lap  4", "1:36.200", 477.0, 573.2),
+        ("lap  5", "1:16.800", 573.2, 650.0),
+        ("lap  6", "", 650.0, None),
+        ("cool down", "", 730.0, None),
+    ]
+
+
+def test_parse_race_lap_number_handles_laps_and_special_rows():
+    assert plotter.parse_race_lap_number("lap  1") == 1
+    assert plotter.parse_race_lap_number("lap 12") == 12
+    assert plotter.parse_race_lap_number("formation") is None
+    assert plotter.parse_race_lap_number("cool down") is None
+    assert plotter.parse_race_lap_number("hot lap") is None
+
+
+def test_series_from_race_rows_drops_formation_cooldown_and_untimed_laps():
+    series = plotter.series_from_race_rows("jackey", sample_race_rows())
+    assert series.label == "jackey"
+    assert [lap.lap_number for lap in series.laps] == [1, 2, 3, 4, 5]
+    assert [lap.time_seconds for lap in series.laps] == pytest.approx([82.5, 77.4, 77.1, 96.2, 76.8])
+    assert [lap.is_pit_in for lap in series.laps] == [False, False, False, True, False]
+
+
+def test_series_from_race_rows_supports_sub_minute_lap_times():
+    rows = [
+        ("lap  1", "58.250", 10.0, 68.25),
+        ("lap  2", "57.500", 68.25, 125.75),
+        ("lap  3", "57.750", 125.75, 183.5),
+    ]
+    series = plotter.series_from_race_rows("short_track", rows)
+    assert [lap.time_seconds for lap in series.laps] == pytest.approx([58.25, 57.5, 57.75])
+    assert all(not lap.is_pit_in for lap in series.laps)
+
+
+def test_series_from_race_rows_raises_when_no_timed_laps_exist():
+    rows = [
+        ("formation", "", 10.0, 20.0),
+        ("lap  1", "", 20.0, None),
+        ("cool down", "", 100.0, None),
+    ]
+    with pytest.raises(ValueError, match="empty_race"):
+        plotter.series_from_race_rows("empty_race", rows)
+
+
+def test_flag_pit_in_laps_uses_median_plus_threshold_and_ignores_standing_start():
+    # Median of [83.0, 77.5, 77.2, 95.0, 76.8] is 77.5 -> cutoff 87.5.
+    laps = [(1, 83.0), (2, 77.5), (3, 77.2), (4, 95.0), (5, 76.8)]
+    flagged = plotter.flag_pit_in_laps(laps)
+    assert [lap.is_pit_in for lap in flagged] == [False, False, False, True, False]
+
+    # Exact threshold boundary counts as pit-in.
+    boundary_laps = [(1, 80.0), (2, 80.0), (3, 80.0 + plotter.PIT_IN_THRESHOLD_SECONDS)]
+    assert [lap.is_pit_in for lap in plotter.flag_pit_in_laps(boundary_laps)] == [False, False, True]
+
+
+def test_flag_pit_in_laps_does_not_flag_when_fewer_than_minimum_laps():
+    short = [(1, 78.0), (2, 110.0)]
+    flagged = plotter.flag_pit_in_laps(short)
+    assert [lap.is_pit_in for lap in flagged] == [False, False]
+
+
+def test_flag_pit_in_laps_rejects_non_positive_threshold():
+    with pytest.raises(ValueError, match="positive"):
+        plotter.flag_pit_in_laps([(1, 80.0), (2, 80.0), (3, 80.0)], threshold_seconds=0.0)
+
+
+def test_fit_lap_trend_excludes_pit_in_laps():
+    laps = (
+        plotter.TimedLap(1, 80.0, False),
+        plotter.TimedLap(2, 79.5, False),
+        plotter.TimedLap(3, 105.0, True),
+        plotter.TimedLap(4, 78.5, False),
+    )
+    trend = plotter.fit_lap_trend(laps)
+    assert trend is not None
+    slope, intercept = trend
+    assert slope == pytest.approx(-0.5)
+    assert intercept == pytest.approx(80.5)
+
+
+def test_fit_lap_trend_returns_none_with_fewer_than_two_non_pit_laps():
+    one_clean = (
+        plotter.TimedLap(1, 80.0, False),
+        plotter.TimedLap(2, 105.0, True),
+    )
+    assert plotter.fit_lap_trend(one_clean) is None
+    assert plotter.fit_lap_trend(()) is None
+
+
+def test_format_axis_lap_time_formats_minutes_and_rounds_cleanly():
+    assert plotter.format_axis_lap_time(78.0) == "1:18.0"
+    assert plotter.format_axis_lap_time(65.25) == "1:05.2"
+    assert plotter.format_axis_lap_time(59.99) == "1:00.0"
+    assert plotter.format_axis_lap_time(45.3) == "45.3"
+    assert plotter.format_axis_lap_time(-1.0) == ""
+
+
+def test_default_output_path_places_png_next_to_first_input():
+    output = plotter.default_output_path(["/races/imola/jackey.mp4", "/races/imola/keith.mp4"])
+    assert output == Path("/races/imola/jackey_lap_times.png")
+    with pytest.raises(ValueError):
+        plotter.default_output_path([])
+
+
+def test_build_lap_time_figure_overlays_multiple_series_pit_markers_and_trends():
+    jackey = plotter.series_from_race_rows("jackey", sample_race_rows())
+    keith_rows = [
+        ("lap  1", "1:21.800", 10.0, 91.8),
+        ("lap  2", "1:18.000", 91.8, 169.8),
+        ("lap  3", "1:17.600", 169.8, 247.4),
+        ("lap  4", "1:17.200", 247.4, 324.6),
+        ("lap  5", "1:17.000", 324.6, 401.6),
+    ]
+    keith = plotter.series_from_race_rows("keith", keith_rows)
+
+    figure = plotter.build_lap_time_figure([jackey, keith], is_trend_shown=True)
+    ax = figure.axes[0]
+    legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert "jackey" in legend_labels
+    assert "keith" in legend_labels
+    assert "jackey trend" in legend_labels
+    assert "keith trend" in legend_labels
+    assert plotter.PIT_LEGEND_LABEL in legend_labels
+    pit_annotations = [text.get_text() for text in ax.texts]
+    assert pit_annotations == [plotter.PIT_ANNOTATION_TEXT]
+
+
+def test_build_lap_time_figure_omits_pit_legend_when_no_pit_laps():
+    clean_rows = [
+        ("lap  1", "1:18.000", 10.0, 88.0),
+        ("lap  2", "1:17.500", 88.0, 165.5),
+        ("lap  3", "1:17.200", 165.5, 242.7),
+    ]
+    series = plotter.series_from_race_rows("clean", clean_rows)
+    figure = plotter.build_lap_time_figure([series], is_trend_shown=False)
+    ax = figure.axes[0]
+    legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert legend_labels == ["clean"]
+    assert list(ax.texts) == []
+    line = ax.lines[0]
+    assert list(line.get_xdata()) == [1, 2, 3]
+    assert list(line.get_ydata()) == pytest.approx([78.0, 77.5, 77.2])
+
+
+def test_build_lap_time_figure_rejects_empty_series():
+    with pytest.raises(ValueError, match="DriverSeries"):
+        plotter.build_lap_time_figure([])
+
+
+def test_run_writes_valid_png_with_injected_indexer(tmp_path):
+    first_video = tmp_path / "jackey.mp4"
+    second_video = tmp_path / "keith.mp4"
+    rows_by_video = {
+        str(first_video): sample_race_rows(),
+        str(second_video): [
+            ("formation", "", 50.0, 170.0),
+            ("lap  1", "1:22.000", 170.0, 252.0),
+            ("lap  2", "1:17.900", 252.0, 329.9),
+            ("lap  3", "1:17.500", 329.9, 407.4),
+            ("cool down", "", 407.4, None),
+        ],
+    }
+
+    output = plotter.run(
+        [first_video, second_video],
+        is_trend_shown=True,
+        index_race=lambda path: rows_by_video[path],
+    )
+    assert output == tmp_path / "jackey_lap_times.png"
+    assert output.is_file()
+    assert output.read_bytes().startswith(PNG_SIGNATURE)
+
+
+def test_run_respects_explicit_output_path(tmp_path):
+    video = tmp_path / "jackey.mp4"
+    custom_output = tmp_path / "custom_chart.png"
+    saved = plotter.run(
+        [video],
+        output_path=custom_output,
+        index_race=lambda _path: sample_race_rows(),
+    )
+    assert saved == custom_output
+    assert custom_output.read_bytes().startswith(PNG_SIGNATURE)
+
+
+def test_run_propagates_non_race_error_from_indexer(tmp_path):
+    def reject_quali(path):
+        raise ValueError(f"Not a race session: {path}")
+
+    with pytest.raises(ValueError, match="Not a race session"):
+        plotter.run([tmp_path / "quali.mp4"], index_race=reject_quali)
+
+
+def test_run_rejects_invalid_arguments():
+    with pytest.raises(ValueError, match="video path"):
+        plotter.run([])
+    with pytest.raises(ValueError, match="positive"):
+        plotter.run(["race.mp4"], pit_threshold_seconds=0.0)
+
+
+def test_main_parses_flags_and_calls_run(monkeypatch, tmp_path, capsys):
+    captured = {}
+
+    def fake_run(video_paths, output_path=None, is_trend_shown=False, pit_threshold_seconds=0.0):
+        captured["video_paths"] = video_paths
+        captured["output_path"] = output_path
+        captured["is_trend_shown"] = is_trend_shown
+        captured["pit_threshold_seconds"] = pit_threshold_seconds
+        return tmp_path / "out.png"
+
+    monkeypatch.setattr(plotter, "run", fake_run)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "f1_plot_lap_times.py",
+            "jackey.mp4",
+            "keith.mp4",
+            "--output",
+            str(tmp_path / "out.png"),
+            "--trend",
+            "--pit-threshold",
+            "12.5",
+        ],
+    )
+    plotter.main()
+    assert captured == {
+        "video_paths": ["jackey.mp4", "keith.mp4"],
+        "output_path": str(tmp_path / "out.png"),
+        "is_trend_shown": True,
+        "pit_threshold_seconds": 12.5,
+    }
+    assert "out.png" in capsys.readouterr().out
+

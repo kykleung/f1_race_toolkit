@@ -6,10 +6,11 @@ Coding practices: `.cursor/rules/coding-practices.mdc` (attached when editing Py
 
 ## Scripts in use
 
-Day-to-day work stays in these two files:
+Day-to-day work stays in these files:
 
 - `f1_search_frame.py` is the GUI used to narrow down a sync timestamp. The user opens two copies, one per recording.
 - `f1_create_split_screen_video.py` encodes the side-by-side video. The user runs it by hand after those timestamps are known.
+- `f1_plot_lap_times.py` indexes one or more race recordings and writes a PNG line graph of lap times, marking pit-in laps and optionally overlaying trend lines.
 
 Other Python files in the repo (`f1_23_search_start_frame.py`, `f1_23_search_matching_frame.py`, `f1_23_create_image_mask.py`, `f1_23_create_split_screen_video.py`) are older. Leave them alone unless the user names one. `yt-dl.bash` downloads a source with yt-dlp (`299+251`, then `232+234`, then `136+251`).
 
