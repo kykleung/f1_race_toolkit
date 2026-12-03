@@ -289,8 +289,8 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
 
     ax_top.set_ylim(axis_break.pit_low, axis_break.pit_high)
     ax_bottom.set_ylim(axis_break.race_low, axis_break.race_high)
-    ax_top.set_title(PLOT_TITLE)
-    ax_bottom.set_ylabel("Lap time")
+    figure.suptitle(PLOT_TITLE)
+    figure.supylabel("Lap time")
     _style_lap_axis(ax_top, show_xlabel=False)
     _style_lap_axis(ax_bottom, show_xlabel=True)
     ax_top.spines["bottom"].set_visible(False)
@@ -299,7 +299,7 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     ax_bottom.xaxis.tick_bottom()
     _draw_axis_break_marks(ax_top, ax_bottom)
     _add_pit_legend(ax_bottom, has_pit_in)
-    figure.subplots_adjust(hspace=BROKEN_AXIS_HSPACE)
+    figure.subplots_adjust(hspace=BROKEN_AXIS_HSPACE, top=0.9, left=0.1)
     return figure
 
 
