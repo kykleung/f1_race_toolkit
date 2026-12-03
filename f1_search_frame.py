@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
 import tkinter as tk
 from tkinter import messagebox, Label, filedialog
 import cv2
@@ -2138,12 +2139,24 @@ def with_cool_down(events, cool_down_at):
     return events + [(cool_down_at, RACE_COOLDOWN_KIND)]
 
 
-def race_rows_from_samples(
-    video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
-):
-    brackets = race_change_brackets(samples)
+class LapSessionSamples(NamedTuple):
+    duration: float
+    counter_crop: tuple
+    timer_crop: tuple
+    overlay_crop: tuple
+    letter_box: tuple
+    digit_box: tuple
+    digit_samples: list
+    timer_samples: list
+    race_samples: list
+
+
+def race_rows_from_samples(video_path, samples, progress=None):
+    """Return race_lap_rows with official overlay times applied."""
+    timer_crop = samples.timer_crop
+    brackets = race_change_brackets(samples.race_samples)
     jobs = [
-        lambda bracket=bracket: refine_race_bracket(video_path, bracket, crop)
+        lambda bracket=bracket: refine_race_bracket(video_path, bracket, samples.counter_crop)
         for bracket in brackets
     ]
     events = merge_race_events(map_refinements(jobs, progress, "Finding lap changes"))
@@ -2151,30 +2164,26 @@ def race_rows_from_samples(
     events = [
         (time_seconds, kind)
         for time_seconds, kind in events
-        if 0 <= time_seconds <= duration
+        if 0 <= time_seconds <= samples.duration
     ]
     final_laps = [time_seconds for time_seconds, kind in events if isinstance(kind, int)]
     if final_laps:
         if progress is not None:
             progress(index_progress_message(0, None, "Finding cool down"))
-        bracket = cool_down_bracket(timer_samples, final_laps[-1])
+        bracket = cool_down_bracket(samples.timer_samples, final_laps[-1])
         cool_down_at = refine_cool_down(video_path, bracket, timer_crop) if bracket else None
         events = with_cool_down(events, cool_down_at)
     rows = race_lap_rows(events)
-    return apply_official_race_times(video_path, rows, overlay_crop, progress)
+    return apply_official_race_times(video_path, rows, samples.overlay_crop, progress)
 
 
-def index_race_from_samples(
-    video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
-):
-    rows = race_rows_from_samples(
-        video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
-    )
+def index_race_from_samples(video_path, samples, progress=None):
+    rows = race_rows_from_samples(video_path, samples, progress)
     starts = [start for _name, _lap_time, start, _end in rows]
     return starts, format_race_lap_report(rows)
 
 
-def _sample_session_hud(video_path, progress=None):
+def read_lap_session_samples(video_path, progress=None):
     frame_width, frame_height, duration = probe_video_geometry(video_path)
     counter_crop = counter_crop_for_frame(frame_width, frame_height)
     timer_crop = timer_crop_for_frame(frame_width, frame_height)
@@ -2184,25 +2193,18 @@ def _sample_session_hud(video_path, progress=None):
     digit_samples, timer_samples, race_samples = read_hud_keyframe_samples(
         video_path, counter_crop, timer_crop, letter_box, digit_box, progress, keyframe_count,
     )
-    return (
-        counter_crop, timer_crop, overlay_crop, letter_box, digit_box, duration,
+    return LapSessionSamples(
+        duration, counter_crop, timer_crop, overlay_crop, letter_box, digit_box,
         digit_samples, timer_samples, race_samples,
     )
 
 
 def index_race_laps(video_path, progress=None):
     """Return structured (name, lap_time, start, end) rows for a race recording."""
-    (
-        counter_crop, timer_crop, overlay_crop,
-        _letter_box, _digit_box, duration,
-        _digit_samples, timer_samples, race_samples,
-    ) = _sample_session_hud(video_path, progress=progress)
-    if not is_race_session(race_samples):
+    samples = read_lap_session_samples(video_path, progress)
+    if not is_race_session(samples.race_samples):
         raise ValueError(f"Not a race session: {video_path}")
-    return race_rows_from_samples(
-        video_path, race_samples, counter_crop, timer_crop, overlay_crop,
-        timer_samples, duration, progress,
-    )
+    return race_rows_from_samples(video_path, samples, progress)
 
 
 def index_lap_session(video_path, progress=None):
@@ -2211,16 +2213,13 @@ def index_lap_session(video_path, progress=None):
     A race recording is indexed from the current/total counter. Anything else
     uses the qualifying lap digit.
     """
+    samples = read_lap_session_samples(video_path, progress)
+    if is_race_session(samples.race_samples):
+        return index_race_from_samples(video_path, samples, progress)
     (
-        counter_crop, timer_crop, overlay_crop, letter_box, digit_box, duration,
-        digit_samples, timer_samples, race_samples,
-    ) = _sample_session_hud(video_path, progress=progress)
-    if is_race_session(race_samples):
-        return index_race_from_samples(
-            video_path, race_samples, counter_crop, timer_crop, overlay_crop,
-            timer_samples, duration, progress,
-        )
-    lap_crop = counter_crop
+        duration, lap_crop, timer_crop, overlay_crop, letter_box, digit_box,
+        digit_samples, timer_samples, _race_samples,
+    ) = samples
     flying_brackets = lap_brackets_from_digits(digit_samples)
     paired = [
         (time_seconds, digit, state)

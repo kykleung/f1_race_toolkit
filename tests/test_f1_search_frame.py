@@ -727,6 +727,10 @@ def test_last_race_lap_ends_at_cool_down_with_no_time_of_its_own():
     assert "1:16.500" in report[-2]
 
 
+def session_samples(race_samples):
+    return search.LapSessionSamples(200.0, None, None, None, None, None, [], [], race_samples)
+
+
 def test_index_race_laps_returns_structured_rows_for_race_session(monkeypatch):
     race_samples = [(float(index), ("lap", 1)) for index in range(search.RACE_MIN_LAP_READS)]
     expected_rows = [
@@ -735,19 +739,16 @@ def test_index_race_laps_returns_structured_rows_for_race_session(monkeypatch):
         ("cool down", "", 98.0, None),
     ]
     monkeypatch.setattr(
-        search,
-        "_sample_session_hud",
-        lambda _path, progress=None: (None, None, None, None, None, 200.0, [], [], race_samples),
+        search, "read_lap_session_samples", lambda _path, progress=None: session_samples(race_samples),
     )
     monkeypatch.setattr(search, "race_rows_from_samples", lambda *_args: expected_rows)
     assert search.index_race_laps("race.mp4") == expected_rows
 
 
-def test_index_race_laps_rejects_non_race_session(monkeypatch):
+def test_index_race_laps_rejects_a_qualifying_recording(monkeypatch):
+    quali_reads = [(index * 10.0, ("quali", 3)) for index in range(search.RACE_MIN_LAP_READS)]
     monkeypatch.setattr(
-        search,
-        "_sample_session_hud",
-        lambda _path, progress=None: (None, None, None, None, None, 200.0, [], [], []),
+        search, "read_lap_session_samples", lambda _path, progress=None: session_samples(quali_reads),
     )
     with pytest.raises(ValueError, match="quali.mp4"):
         search.index_race_laps("quali.mp4")
@@ -761,7 +762,6 @@ def test_index_race_from_samples_builds_starts_and_report_from_rows(monkeypatch)
         ("cool down", "", 174.5, None),
     ]
     monkeypatch.setattr(search, "race_rows_from_samples", lambda *_args: rows)
-    starts, report = search.index_race_from_samples("race.mp4", [], None, None, None, [], 200.0, None)
+    starts, report = search.index_race_from_samples("race.mp4", session_samples([]))
     assert starts == [10.0, 20.0, 98.0, 174.5]
     assert report == search.format_race_lap_report(rows)
-
