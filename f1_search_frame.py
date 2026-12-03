@@ -2138,7 +2138,7 @@ def with_cool_down(events, cool_down_at):
     return events + [(cool_down_at, RACE_COOLDOWN_KIND)]
 
 
-def index_race_from_samples(
+def race_rows_from_samples(
     video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
 ):
     brackets = race_change_brackets(samples)
@@ -2161,17 +2161,20 @@ def index_race_from_samples(
         cool_down_at = refine_cool_down(video_path, bracket, timer_crop) if bracket else None
         events = with_cool_down(events, cool_down_at)
     rows = race_lap_rows(events)
-    rows = apply_official_race_times(video_path, rows, overlay_crop, progress)
-    starts = [time_seconds for time_seconds, _kind in events]
+    return apply_official_race_times(video_path, rows, overlay_crop, progress)
+
+
+def index_race_from_samples(
+    video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
+):
+    rows = race_rows_from_samples(
+        video_path, samples, crop, timer_crop, overlay_crop, timer_samples, duration, progress,
+    )
+    starts = [start for _name, _lap_time, start, _end in rows]
     return starts, format_race_lap_report(rows)
 
 
-def index_lap_session(video_path, progress=None):
-    """Return lap starts and the console classification lines.
-
-    A race recording is indexed from the current/total counter. Anything else
-    uses the qualifying lap digit.
-    """
+def _sample_session_hud(video_path, progress=None):
     frame_width, frame_height, duration = probe_video_geometry(video_path)
     counter_crop = counter_crop_for_frame(frame_width, frame_height)
     timer_crop = timer_crop_for_frame(frame_width, frame_height)
@@ -2181,6 +2184,37 @@ def index_lap_session(video_path, progress=None):
     digit_samples, timer_samples, race_samples = read_hud_keyframe_samples(
         video_path, counter_crop, timer_crop, letter_box, digit_box, progress, keyframe_count,
     )
+    return (
+        counter_crop, timer_crop, overlay_crop, letter_box, digit_box, duration,
+        digit_samples, timer_samples, race_samples,
+    )
+
+
+def index_race_laps(video_path, progress=None):
+    """Return structured (name, lap_time, start, end) rows for a race recording."""
+    (
+        counter_crop, timer_crop, overlay_crop,
+        _letter_box, _digit_box, duration,
+        _digit_samples, timer_samples, race_samples,
+    ) = _sample_session_hud(video_path, progress=progress)
+    if not is_race_session(race_samples):
+        raise ValueError(f"Not a race session: {video_path}")
+    return race_rows_from_samples(
+        video_path, race_samples, counter_crop, timer_crop, overlay_crop,
+        timer_samples, duration, progress,
+    )
+
+
+def index_lap_session(video_path, progress=None):
+    """Return lap starts and the console classification lines.
+
+    A race recording is indexed from the current/total counter. Anything else
+    uses the qualifying lap digit.
+    """
+    (
+        counter_crop, timer_crop, overlay_crop, letter_box, digit_box, duration,
+        digit_samples, timer_samples, race_samples,
+    ) = _sample_session_hud(video_path, progress=progress)
     if is_race_session(race_samples):
         return index_race_from_samples(
             video_path, race_samples, counter_crop, timer_crop, overlay_crop,

@@ -725,3 +725,43 @@ def test_last_race_lap_ends_at_cool_down_with_no_time_of_its_own():
     report = [visible(line) for line in search.format_race_lap_report(rows)]
     assert report[-1].startswith("cool down")
     assert "1:16.500" in report[-2]
+
+
+def test_index_race_laps_returns_structured_rows_for_race_session(monkeypatch):
+    race_samples = [(float(index), ("lap", 1)) for index in range(search.RACE_MIN_LAP_READS)]
+    expected_rows = [
+        ("formation", "", 10.0, 20.0),
+        ("lap  1", "1:18.000", 20.0, 98.0),
+        ("cool down", "", 98.0, None),
+    ]
+    monkeypatch.setattr(
+        search,
+        "_sample_session_hud",
+        lambda _path, progress=None: (None, None, None, None, None, 200.0, [], [], race_samples),
+    )
+    monkeypatch.setattr(search, "race_rows_from_samples", lambda *_args: expected_rows)
+    assert search.index_race_laps("race.mp4") == expected_rows
+
+
+def test_index_race_laps_rejects_non_race_session(monkeypatch):
+    monkeypatch.setattr(
+        search,
+        "_sample_session_hud",
+        lambda _path, progress=None: (None, None, None, None, None, 200.0, [], [], []),
+    )
+    with pytest.raises(ValueError, match="quali.mp4"):
+        search.index_race_laps("quali.mp4")
+
+
+def test_index_race_from_samples_builds_starts_and_report_from_rows(monkeypatch):
+    rows = [
+        ("formation", "", 10.0, 20.0),
+        ("lap  1", "1:18.000", 20.0, 98.0),
+        ("lap  2", "1:16.500", 98.0, 174.5),
+        ("cool down", "", 174.5, None),
+    ]
+    monkeypatch.setattr(search, "race_rows_from_samples", lambda *_args: rows)
+    starts, report = search.index_race_from_samples("race.mp4", [], None, None, None, [], 200.0, None)
+    assert starts == [10.0, 20.0, 98.0, 174.5]
+    assert report == search.format_race_lap_report(rows)
+
