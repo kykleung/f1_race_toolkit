@@ -1,13 +1,11 @@
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-import itertools
 from pathlib import Path
 import re
 import statistics
 import subprocess
 import sys
-from typing import NamedTuple
 
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -21,7 +19,6 @@ TENTHS_PER_SECOND = 10
 TENTHS_PER_MINUTE = 600
 PIT_IN_THRESHOLD_SECONDS = 10.0
 PIT_IN_MIN_LAPS = 3
-TREND_MIN_LAPS = 2
 RACE_LAP_NAME_PATTERN = re.compile(r"^lap\s+(\d+)$")
 
 PLOT_WIDTH_INCHES = 12.0
@@ -37,7 +34,6 @@ PIT_ANNOTATION_OFFSET_PT = 7
 PIT_ANNOTATION_FONT_SIZE = 8
 PIT_LEGEND_COLOUR = "black"
 PIT_LEGEND_LABEL = "Pit-in lap"
-TREND_LINE_ALPHA = 0.65
 GRID_ALPHA = 0.35
 PLOT_TITLE = "Race Lap Times"
 
@@ -53,11 +49,6 @@ class TimedLap:
 class DriverSeries:
     label: str
     laps: tuple[TimedLap, ...]
-
-
-class LapTrend(NamedTuple):
-    slope: float
-    intercept: float
 
 
 def parse_race_lap_number(name: str) -> int | None:
@@ -112,19 +103,6 @@ def series_from_race_rows(
     return DriverSeries(label=label, laps=flag_pit_in_laps(raw_laps, pit_threshold_seconds))
 
 
-def fit_theil_sen_trend(laps: Sequence[TimedLap]) -> LapTrend | None:
-    clean_laps = [lap for lap in laps if not lap.is_pit_in]
-    if len({lap.lap_number for lap in clean_laps}) < TREND_MIN_LAPS:
-        return None
-    slope = statistics.median(
-        (later.time_seconds - earlier.time_seconds) / (later.lap_number - earlier.lap_number)
-        for earlier, later in itertools.combinations(clean_laps, 2)
-        if later.lap_number != earlier.lap_number
-    )
-    intercept = statistics.median(lap.time_seconds - slope * lap.lap_number for lap in clean_laps)
-    return LapTrend(slope, intercept)
-
-
 def format_axis_lap_time(seconds: float, _position: object = None) -> str:
     if seconds < 0:
         return ""
@@ -156,7 +134,7 @@ def require_paths_exist(video_paths: Sequence[str | Path], output_path: str | Pa
         raise ValueError(f"Output directory {output_directory} does not exist")
 
 
-def _plot_driver_series(ax, series: DriverSeries, is_trend_shown: bool) -> bool:
+def _plot_driver_series(ax, series: DriverSeries) -> bool:
     lap_numbers = [lap.lap_number for lap in series.laps]
     times = [lap.time_seconds for lap in series.laps]
     line = ax.plot(lap_numbers, times, marker="o", markersize=LAP_MARKER_SIZE, label=series.label)[0]
@@ -187,28 +165,10 @@ def _plot_driver_series(ax, series: DriverSeries, is_trend_shown: bool) -> bool:
                 fontsize=PIT_ANNOTATION_FONT_SIZE,
                 color=series_colour,
             )
-
-    if is_trend_shown:
-        trend = fit_theil_sen_trend(series.laps)
-        if trend is not None:
-            clean_numbers = [lap.lap_number for lap in series.laps if not lap.is_pit_in]
-            trend_x = [min(clean_numbers), max(clean_numbers)]
-            trend_y = [trend.slope * lap_number + trend.intercept for lap_number in trend_x]
-            ax.plot(
-                trend_x,
-                trend_y,
-                linestyle="--",
-                alpha=TREND_LINE_ALPHA,
-                color=series_colour,
-                label=f"{series.label} trend",
-            )
     return bool(pit_laps)
 
 
-def build_lap_time_figure(
-    series_list: Sequence[DriverSeries],
-    is_trend_shown: bool = False,
-) -> Figure:
+def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     if not series_list:
         raise ValueError("At least one DriverSeries is required to build a plot.")
     figure = Figure(figsize=(PLOT_WIDTH_INCHES, PLOT_HEIGHT_INCHES), dpi=PLOT_DPI)
@@ -216,7 +176,7 @@ def build_lap_time_figure(
 
     has_pit_in = False
     for series in series_list:
-        if _plot_driver_series(ax, series, is_trend_shown):
+        if _plot_driver_series(ax, series):
             has_pit_in = True
 
     ax.set_title(PLOT_TITLE)
@@ -248,13 +208,9 @@ def build_lap_time_figure(
     return figure
 
 
-def write_lap_time_plot(
-    series_list: Sequence[DriverSeries],
-    output_path: str | Path,
-    is_trend_shown: bool = False,
-) -> Path:
+def write_lap_time_plot(series_list: Sequence[DriverSeries], output_path: str | Path) -> Path:
     target = Path(output_path)
-    figure = build_lap_time_figure(series_list, is_trend_shown=is_trend_shown)
+    figure = build_lap_time_figure(series_list)
     figure.savefig(target, dpi=PLOT_DPI)
     return target
 
@@ -262,7 +218,6 @@ def write_lap_time_plot(
 def run(
     video_paths: Sequence[str | Path],
     output_path: str | Path | None = None,
-    is_trend_shown: bool = False,
     pit_threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
     index_race: Callable[[str], list[search.RaceLapRow]] = search.index_race_laps,
 ) -> Path:
@@ -280,7 +235,7 @@ def run(
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
             raise ValueError(search.failure_message(error, str(video_path))) from error
         series_list.append(series)
-    return write_lap_time_plot(series_list, target, is_trend_shown=is_trend_shown)
+    return write_lap_time_plot(series_list, target)
 
 
 def main():
@@ -299,11 +254,6 @@ def main():
         help="Output PNG path (default: <first_input_stem>_lap_times.png next to the first input).",
     )
     parser.add_argument(
-        "--trend",
-        action="store_true",
-        help="Draw a Theil-Sen trend line per recording fitted to non-pit timed laps.",
-    )
-    parser.add_argument(
         "--pit-threshold",
         type=float,
         default=PIT_IN_THRESHOLD_SECONDS,
@@ -314,7 +264,6 @@ def main():
         saved_path = run(
             args.video_paths,
             output_path=args.output,
-            is_trend_shown=args.trend,
             pit_threshold_seconds=args.pit_threshold,
         )
     except (OSError, ValueError, RuntimeError) as error:

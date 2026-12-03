@@ -88,39 +88,6 @@ def test_flag_pit_in_laps_rejects_non_positive_threshold():
         plotter.flag_pit_in_laps([(1, 80.0), (2, 80.0), (3, 80.0)], threshold_seconds=0.0)
 
 
-def test_fit_theil_sen_trend_excludes_pit_in_laps():
-    laps = (
-        plotter.TimedLap(1, 80.0, False),
-        plotter.TimedLap(2, 79.5, False),
-        plotter.TimedLap(3, 105.0, True),
-        plotter.TimedLap(4, 78.5, False),
-    )
-    trend = plotter.fit_theil_sen_trend(laps)
-    assert trend == pytest.approx(plotter.LapTrend(slope=-0.5, intercept=80.5))
-
-
-def test_fit_theil_sen_trend_ignores_a_slow_standing_start():
-    laps = (
-        plotter.TimedLap(1, 85.0, False),
-        plotter.TimedLap(2, 80.0, False),
-        plotter.TimedLap(3, 79.5, False),
-        plotter.TimedLap(4, 79.0, False),
-        plotter.TimedLap(5, 78.5, False),
-    )
-    assert plotter.fit_theil_sen_trend(laps) == pytest.approx(plotter.LapTrend(slope=-0.5, intercept=81.0))
-
-
-def test_fit_theil_sen_trend_returns_none_with_fewer_than_two_non_pit_laps():
-    one_clean = (
-        plotter.TimedLap(1, 80.0, False),
-        plotter.TimedLap(2, 105.0, True),
-    )
-    assert plotter.fit_theil_sen_trend(one_clean) is None
-    assert plotter.fit_theil_sen_trend(()) is None
-    repeated_lap = (plotter.TimedLap(1, 80.0, False), plotter.TimedLap(1, 81.0, False))
-    assert plotter.fit_theil_sen_trend(repeated_lap) is None
-
-
 def test_format_axis_lap_time_formats_minutes_and_rounds_cleanly():
     assert plotter.format_axis_lap_time(78.0) == "1:18.0"
     assert plotter.format_axis_lap_time(65.25) == "1:05.2"
@@ -136,7 +103,7 @@ def test_default_output_path_places_png_next_to_first_input():
         plotter.default_output_path([])
 
 
-def test_build_lap_time_figure_overlays_multiple_series_pit_markers_and_trends():
+def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     jackey = plotter.series_from_race_rows("jackey", sample_race_rows())
     keith_rows = [
         search.RaceLapRow("lap  1", "1:21.800", 10.0, 91.8),
@@ -147,13 +114,11 @@ def test_build_lap_time_figure_overlays_multiple_series_pit_markers_and_trends()
     ]
     keith = plotter.series_from_race_rows("keith", keith_rows)
 
-    figure = plotter.build_lap_time_figure([jackey, keith], is_trend_shown=True)
+    figure = plotter.build_lap_time_figure([jackey, keith])
     ax = figure.axes[0]
     legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
     assert "jackey" in legend_labels
     assert "keith" in legend_labels
-    assert "jackey trend" in legend_labels
-    assert "keith trend" in legend_labels
     assert plotter.PIT_LEGEND_LABEL in legend_labels
     pit_annotations = [text.get_text() for text in ax.texts]
     assert pit_annotations == [plotter.PIT_ANNOTATION_TEXT]
@@ -166,7 +131,7 @@ def test_build_lap_time_figure_omits_pit_legend_when_no_pit_laps():
         search.RaceLapRow("lap  3", "1:17.200", 165.5, 242.7),
     ]
     series = plotter.series_from_race_rows("clean", clean_rows)
-    figure = plotter.build_lap_time_figure([series], is_trend_shown=False)
+    figure = plotter.build_lap_time_figure([series])
     ax = figure.axes[0]
     legend_labels = [text.get_text() for text in ax.get_legend().get_texts()]
     assert legend_labels == ["clean"]
@@ -199,7 +164,6 @@ def test_run_writes_valid_png_with_injected_indexer(tmp_path):
 
     output = plotter.run(
         [first_video, second_video],
-        is_trend_shown=True,
         index_race=lambda path: rows_by_video[path],
     )
     assert output == tmp_path / "jackey_lap_times.png"
@@ -264,10 +228,9 @@ def test_run_rejects_invalid_arguments():
 def test_main_parses_flags_and_calls_run(monkeypatch, tmp_path, capsys):
     captured = {}
 
-    def fake_run(video_paths, output_path=None, is_trend_shown=False, pit_threshold_seconds=0.0):
+    def fake_run(video_paths, output_path=None, pit_threshold_seconds=0.0):
         captured["video_paths"] = video_paths
         captured["output_path"] = output_path
-        captured["is_trend_shown"] = is_trend_shown
         captured["pit_threshold_seconds"] = pit_threshold_seconds
         return tmp_path / "out.png"
 
@@ -280,7 +243,6 @@ def test_main_parses_flags_and_calls_run(monkeypatch, tmp_path, capsys):
             "keith.mp4",
             "--output",
             str(tmp_path / "out.png"),
-            "--trend",
             "--pit-threshold",
             "12.5",
         ],
@@ -289,8 +251,6 @@ def test_main_parses_flags_and_calls_run(monkeypatch, tmp_path, capsys):
     assert captured == {
         "video_paths": ["jackey.mp4", "keith.mp4"],
         "output_path": str(tmp_path / "out.png"),
-        "is_trend_shown": True,
         "pit_threshold_seconds": 12.5,
     }
     assert "out.png" in capsys.readouterr().out
-
