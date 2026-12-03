@@ -1975,6 +1975,13 @@ def race_lap_name(kind):
     return f"lap {kind:>2}"
 
 
+class RaceLapRow(NamedTuple):
+    name: str
+    lap_time: str
+    start: float
+    end: float | None
+
+
 def race_lap_rows(events):
     """Return (name, lap time, start, end) for the formation lap and each race lap."""
     rows = []
@@ -1985,11 +1992,11 @@ def race_lap_rows(events):
                 end = later_time
                 break
         if kind in (RACE_FORMATION_KIND, RACE_COOLDOWN_KIND) or end is None:
-            rows.append((race_lap_name(kind), "", time_seconds, end))
+            rows.append(RaceLapRow(race_lap_name(kind), "", time_seconds, end))
             continue
         duration_ms = int(round(end * 1000)) - int(round(time_seconds * 1000))
         lap_time = format_clock_milliseconds(duration_ms) if duration_ms > 0 else ""
-        rows.append((race_lap_name(kind), lap_time, time_seconds, end))
+        rows.append(RaceLapRow(race_lap_name(kind), lap_time, time_seconds, end))
     return rows
 
 
@@ -2053,24 +2060,21 @@ def refine_race_bracket(video_path, bracket, crop):
 
 def apply_official_race_times(video_path, rows, crop, progress=None):
     spans = [
-        (start, end, int(round(end * 1000)) - int(round(start * 1000)))
-        for _name, lap_time, start, end in rows
-        if lap_time and end is not None
+        (row.start, row.end, int(round(row.end * 1000)) - int(round(row.start * 1000)))
+        for row in rows
+        if row.lap_time and row.end is not None
     ]
     if not spans:
         return rows
     labelled = with_overlay_hot_lap_times(
         video_path,
-        [(lap_time, start) for _name, lap_time, start, _end in rows if _end is not None and lap_time],
+        [(row.lap_time, row.start) for row in rows if row.end is not None and row.lap_time],
         spans,
         crop,
         progress,
     )
     official = {start: label for label, start in labelled}
-    updated = []
-    for name, lap_time, start, end in rows:
-        updated.append((name, official.get(start, lap_time), start, end))
-    return updated
+    return [row._replace(lap_time=official.get(row.start, row.lap_time)) for row in rows]
 
 
 def cool_down_time(frames):
@@ -2152,7 +2156,6 @@ class LapSessionSamples(NamedTuple):
 
 
 def race_rows_from_samples(video_path, samples, progress=None):
-    """Return race_lap_rows with official overlay times applied."""
     timer_crop = samples.timer_crop
     brackets = race_change_brackets(samples.race_samples)
     jobs = [
@@ -2200,7 +2203,6 @@ def read_lap_session_samples(video_path, progress=None):
 
 
 def index_race_laps(video_path, progress=None):
-    """Return structured (name, lap_time, start, end) rows for a race recording."""
     samples = read_lap_session_samples(video_path, progress)
     if not is_race_session(samples.race_samples):
         raise ValueError(f"Not a race session: {video_path}")
@@ -2216,22 +2218,19 @@ def index_lap_session(video_path, progress=None):
     samples = read_lap_session_samples(video_path, progress)
     if is_race_session(samples.race_samples):
         return index_race_from_samples(video_path, samples, progress)
-    (
-        duration, lap_crop, timer_crop, overlay_crop, letter_box, digit_box,
-        digit_samples, timer_samples, _race_samples,
-    ) = samples
-    flying_brackets = lap_brackets_from_digits(digit_samples)
+    flying_brackets = lap_brackets_from_digits(samples.digit_samples)
     paired = [
         (time_seconds, digit, state)
-        for (time_seconds, digit), (_timer_time, state) in zip(digit_samples, timer_samples, strict=True)
+        for (time_seconds, digit), (_timer_time, state)
+        in zip(samples.digit_samples, samples.timer_samples, strict=True)
     ]
     garage_brackets = garage_exit_brackets(paired)
-    opening_digit = opening_out_lap_digit(digit_samples, garage_brackets)
+    opening_digit = opening_out_lap_digit(samples.digit_samples, garage_brackets)
     flying_brackets, digit_in_brackets = take_final_digit_step_as_in_lap(
         flying_brackets, opening_digit is not None,
     )
-    in_brackets = in_lap_brackets(timer_samples, flying_brackets, digit_samples)
-    timer_hot_brackets = timer_hot_lap_brackets(timer_samples, flying_brackets, digit_samples)
+    in_brackets = in_lap_brackets(samples.timer_samples, flying_brackets, samples.digit_samples)
+    timer_hot_brackets = timer_hot_lap_brackets(samples.timer_samples, flying_brackets, samples.digit_samples)
     opening_end = None
     if opening_digit is not None:
         if flying_brackets:
@@ -2242,33 +2241,33 @@ def index_lap_session(video_path, progress=None):
     if opening_digit is not None and opening_end is not None:
         opening_jobs = [
             lambda: opening_lap_start_in_span(
-                video_path, lap_crop, letter_box, digit_box, opening_digit, opening_end,
+                video_path, samples.counter_crop, samples.letter_box, samples.digit_box, opening_digit, opening_end,
             ),
         ]
     flying_jobs = [
         lambda bracket=bracket: lap_start_in_bracket(
-            video_path, bracket, lap_crop, letter_box, digit_box,
+            video_path, bracket, samples.counter_crop, samples.letter_box, samples.digit_box,
         )
         for bracket in flying_brackets
     ]
     garage_jobs = [
         lambda bracket=bracket: garage_exit_in_bracket(
-            video_path, bracket, lap_crop, letter_box, digit_box,
+            video_path, bracket, samples.counter_crop, samples.letter_box, samples.digit_box,
         )
         for bracket in garage_brackets
     ]
     digit_in_jobs = [
         lambda bracket=bracket: lap_start_in_bracket(
-            video_path, bracket, lap_crop, letter_box, digit_box,
+            video_path, bracket, samples.counter_crop, samples.letter_box, samples.digit_box,
         )
         for bracket in digit_in_brackets
     ]
     in_jobs = [
-        lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, timer_crop)
+        lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, samples.timer_crop)
         for bracket in in_brackets
     ]
     timer_hot_jobs = [
-        lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, timer_crop)
+        lambda bracket=bracket: in_lap_in_bracket(video_path, bracket, samples.timer_crop)
         for bracket in timer_hot_brackets
     ]
     refined = map_refinements(
@@ -2281,23 +2280,23 @@ def index_lap_session(video_path, progress=None):
     digit_in_count = len(digit_in_jobs)
     in_count = len(in_jobs)
     cursor = 0
-    opening_exits = kept_times(refined[cursor:cursor + opening_count], duration)
+    opening_exits = kept_times(refined[cursor:cursor + opening_count], samples.duration)
     cursor += opening_count
-    digit_flying = kept_times(refined[cursor:cursor + flying_count], duration)
+    digit_flying = kept_times(refined[cursor:cursor + flying_count], samples.duration)
     cursor += flying_count
-    garage_exits = kept_times(refined[cursor:cursor + garage_count], duration)
+    garage_exits = kept_times(refined[cursor:cursor + garage_count], samples.duration)
     cursor += garage_count
-    digit_in_laps = kept_times(refined[cursor:cursor + digit_in_count], duration)
+    digit_in_laps = kept_times(refined[cursor:cursor + digit_in_count], samples.duration)
     cursor += digit_in_count
-    in_laps = kept_times(refined[cursor:cursor + in_count], duration)
+    in_laps = kept_times(refined[cursor:cursor + in_count], samples.duration)
     cursor += in_count
-    timer_flying = kept_times(refined[cursor:], duration)
-    flying_starts = kept_times(digit_flying + timer_flying, duration)
-    garage_exits = kept_times(opening_exits + garage_exits, duration)
-    in_laps = kept_times(digit_in_laps + in_laps, duration)
+    timer_flying = kept_times(refined[cursor:], samples.duration)
+    flying_starts = kept_times(digit_flying + timer_flying, samples.duration)
+    garage_exits = kept_times(opening_exits + garage_exits, samples.duration)
+    in_laps = kept_times(digit_in_laps + in_laps, samples.duration)
     entries = classify_finished_laps(flying_starts, garage_exits, in_laps)
     spans = hot_lap_spans(flying_starts, garage_exits, in_laps)
-    entries = with_overlay_hot_lap_times(video_path, entries, spans, overlay_crop, progress)
+    entries = with_overlay_hot_lap_times(video_path, entries, spans, samples.overlay_crop, progress)
     return flying_starts, format_lap_report(entries)
 
 

@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 import f1_plot_lap_times as plotter
+import f1_search_frame as search
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -11,14 +12,14 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 def sample_race_rows():
     return [
-        ("formation", "", 120.0, 240.0),
-        ("lap  1", "1:22.500", 240.0, 322.5),
-        ("lap  2", "1:17.400", 322.5, 399.9),
-        ("lap  3", "1:17.100", 399.9, 477.0),
-        ("lap  4", "1:36.200", 477.0, 573.2),
-        ("lap  5", "1:16.800", 573.2, 650.0),
-        ("lap  6", "", 650.0, None),
-        ("cool down", "", 730.0, None),
+        search.RaceLapRow("formation", "", 120.0, 240.0),
+        search.RaceLapRow("lap  1", "1:22.500", 240.0, 322.5),
+        search.RaceLapRow("lap  2", "1:17.400", 322.5, 399.9),
+        search.RaceLapRow("lap  3", "1:17.100", 399.9, 477.0),
+        search.RaceLapRow("lap  4", "1:36.200", 477.0, 573.2),
+        search.RaceLapRow("lap  5", "1:16.800", 573.2, 650.0),
+        search.RaceLapRow("lap  6", "", 650.0, None),
+        search.RaceLapRow("cool down", "", 730.0, None),
     ]
 
 
@@ -40,9 +41,9 @@ def test_series_from_race_rows_drops_formation_cooldown_and_untimed_laps():
 
 def test_series_from_race_rows_supports_sub_minute_lap_times():
     rows = [
-        ("lap  1", "58.250", 10.0, 68.25),
-        ("lap  2", "57.500", 68.25, 125.75),
-        ("lap  3", "57.750", 125.75, 183.5),
+        search.RaceLapRow("lap  1", "58.250", 10.0, 68.25),
+        search.RaceLapRow("lap  2", "57.500", 68.25, 125.75),
+        search.RaceLapRow("lap  3", "57.750", 125.75, 183.5),
     ]
     series = plotter.series_from_race_rows("short_track", rows)
     assert [lap.time_seconds for lap in series.laps] == pytest.approx([58.25, 57.5, 57.75])
@@ -51,27 +52,26 @@ def test_series_from_race_rows_supports_sub_minute_lap_times():
 
 def test_series_from_race_rows_raises_when_no_timed_laps_exist():
     rows = [
-        ("formation", "", 10.0, 20.0),
-        ("lap  1", "", 20.0, None),
-        ("cool down", "", 100.0, None),
+        search.RaceLapRow("formation", "", 10.0, 20.0),
+        search.RaceLapRow("lap  1", "", 20.0, None),
+        search.RaceLapRow("cool down", "", 100.0, None),
     ]
     with pytest.raises(ValueError, match="empty_race"):
         plotter.series_from_race_rows("empty_race", rows)
 
 
 def test_flag_pit_in_laps_uses_median_plus_threshold_and_ignores_standing_start():
-    # Median of [83.0, 77.5, 77.2, 95.0, 76.8] is 77.5 -> cutoff 87.5.
     laps = [(1, 83.0), (2, 77.5), (3, 77.2), (4, 95.0), (5, 76.8)]
     flagged = plotter.flag_pit_in_laps(laps)
     assert [lap.is_pit_in for lap in flagged] == [False, False, False, True, False]
 
-    # Exact threshold boundary counts as pit-in.
+
+def test_flag_pit_in_laps_counts_a_lap_exactly_at_the_threshold():
     boundary_laps = [(1, 80.0), (2, 80.0), (3, 80.0 + plotter.PIT_IN_THRESHOLD_SECONDS)]
     assert [lap.is_pit_in for lap in plotter.flag_pit_in_laps(boundary_laps)] == [False, False, True]
 
 
 def test_flag_pit_in_laps_flags_only_the_in_lap_not_the_slow_out_lap_after_it():
-    # Median 80.0 -> cutoff 90.0. Lap 3 is the in lap, lap 4 the slow out lap.
     laps = [(1, 80.0), (2, 80.0), (3, 95.0), (4, 93.0), (5, 80.0), (6, 80.0)]
     flagged = plotter.flag_pit_in_laps(laps)
     assert [lap.is_pit_in for lap in flagged] == [False, False, True, False, False, False]
@@ -88,21 +88,18 @@ def test_flag_pit_in_laps_rejects_non_positive_threshold():
         plotter.flag_pit_in_laps([(1, 80.0), (2, 80.0), (3, 80.0)], threshold_seconds=0.0)
 
 
-def test_fit_lap_trend_excludes_pit_in_laps():
+def test_fit_theil_sen_trend_excludes_pit_in_laps():
     laps = (
         plotter.TimedLap(1, 80.0, False),
         plotter.TimedLap(2, 79.5, False),
         plotter.TimedLap(3, 105.0, True),
         plotter.TimedLap(4, 78.5, False),
     )
-    trend = plotter.fit_lap_trend(laps)
-    assert trend is not None
-    slope, intercept = trend
-    assert slope == pytest.approx(-0.5)
-    assert intercept == pytest.approx(80.5)
+    trend = plotter.fit_theil_sen_trend(laps)
+    assert trend == pytest.approx(plotter.LapTrend(slope=-0.5, intercept=80.5))
 
 
-def test_fit_lap_trend_ignores_a_slow_standing_start():
+def test_fit_theil_sen_trend_ignores_a_slow_standing_start():
     laps = (
         plotter.TimedLap(1, 85.0, False),
         plotter.TimedLap(2, 80.0, False),
@@ -110,20 +107,18 @@ def test_fit_lap_trend_ignores_a_slow_standing_start():
         plotter.TimedLap(4, 79.0, False),
         plotter.TimedLap(5, 78.5, False),
     )
-    slope, intercept = plotter.fit_lap_trend(laps)
-    assert slope == pytest.approx(-0.5)
-    assert intercept == pytest.approx(81.0)
+    assert plotter.fit_theil_sen_trend(laps) == pytest.approx(plotter.LapTrend(slope=-0.5, intercept=81.0))
 
 
-def test_fit_lap_trend_returns_none_with_fewer_than_two_non_pit_laps():
+def test_fit_theil_sen_trend_returns_none_with_fewer_than_two_non_pit_laps():
     one_clean = (
         plotter.TimedLap(1, 80.0, False),
         plotter.TimedLap(2, 105.0, True),
     )
-    assert plotter.fit_lap_trend(one_clean) is None
-    assert plotter.fit_lap_trend(()) is None
+    assert plotter.fit_theil_sen_trend(one_clean) is None
+    assert plotter.fit_theil_sen_trend(()) is None
     repeated_lap = (plotter.TimedLap(1, 80.0, False), plotter.TimedLap(1, 81.0, False))
-    assert plotter.fit_lap_trend(repeated_lap) is None
+    assert plotter.fit_theil_sen_trend(repeated_lap) is None
 
 
 def test_format_axis_lap_time_formats_minutes_and_rounds_cleanly():
@@ -144,11 +139,11 @@ def test_default_output_path_places_png_next_to_first_input():
 def test_build_lap_time_figure_overlays_multiple_series_pit_markers_and_trends():
     jackey = plotter.series_from_race_rows("jackey", sample_race_rows())
     keith_rows = [
-        ("lap  1", "1:21.800", 10.0, 91.8),
-        ("lap  2", "1:18.000", 91.8, 169.8),
-        ("lap  3", "1:17.600", 169.8, 247.4),
-        ("lap  4", "1:17.200", 247.4, 324.6),
-        ("lap  5", "1:17.000", 324.6, 401.6),
+        search.RaceLapRow("lap  1", "1:21.800", 10.0, 91.8),
+        search.RaceLapRow("lap  2", "1:18.000", 91.8, 169.8),
+        search.RaceLapRow("lap  3", "1:17.600", 169.8, 247.4),
+        search.RaceLapRow("lap  4", "1:17.200", 247.4, 324.6),
+        search.RaceLapRow("lap  5", "1:17.000", 324.6, 401.6),
     ]
     keith = plotter.series_from_race_rows("keith", keith_rows)
 
@@ -166,9 +161,9 @@ def test_build_lap_time_figure_overlays_multiple_series_pit_markers_and_trends()
 
 def test_build_lap_time_figure_omits_pit_legend_when_no_pit_laps():
     clean_rows = [
-        ("lap  1", "1:18.000", 10.0, 88.0),
-        ("lap  2", "1:17.500", 88.0, 165.5),
-        ("lap  3", "1:17.200", 165.5, 242.7),
+        search.RaceLapRow("lap  1", "1:18.000", 10.0, 88.0),
+        search.RaceLapRow("lap  2", "1:17.500", 88.0, 165.5),
+        search.RaceLapRow("lap  3", "1:17.200", 165.5, 242.7),
     ]
     series = plotter.series_from_race_rows("clean", clean_rows)
     figure = plotter.build_lap_time_figure([series], is_trend_shown=False)
@@ -194,11 +189,11 @@ def test_run_writes_valid_png_with_injected_indexer(tmp_path):
     rows_by_video = {
         str(first_video): sample_race_rows(),
         str(second_video): [
-            ("formation", "", 50.0, 170.0),
-            ("lap  1", "1:22.000", 170.0, 252.0),
-            ("lap  2", "1:17.900", 252.0, 329.9),
-            ("lap  3", "1:17.500", 329.9, 407.4),
-            ("cool down", "", 407.4, None),
+            search.RaceLapRow("formation", "", 50.0, 170.0),
+            search.RaceLapRow("lap  1", "1:22.000", 170.0, 252.0),
+            search.RaceLapRow("lap  2", "1:17.900", 252.0, 329.9),
+            search.RaceLapRow("lap  3", "1:17.500", 329.9, 407.4),
+            search.RaceLapRow("cool down", "", 407.4, None),
         ],
     }
 

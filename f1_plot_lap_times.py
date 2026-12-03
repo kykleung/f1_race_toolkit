@@ -1,5 +1,3 @@
-"""Plot race lap times from one or more F1 race recordings."""
-
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -9,8 +7,8 @@ import re
 import statistics
 import subprocess
 import sys
+from typing import NamedTuple
 
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter, MaxNLocator
@@ -57,6 +55,11 @@ class DriverSeries:
     laps: tuple[TimedLap, ...]
 
 
+class LapTrend(NamedTuple):
+    slope: float
+    intercept: float
+
+
 def parse_race_lap_number(name: str) -> int | None:
     if name in (search.RACE_FORMATION_KIND, search.RACE_COOLDOWN_KIND):
         return None
@@ -66,15 +69,15 @@ def parse_race_lap_number(name: str) -> int | None:
     return int(match.group(1))
 
 
+def is_pit_in_of_slow_run(is_slow: bool, was_slow: bool) -> bool:
+    """A stop slows the in lap and the out lap; only the first counts."""
+    return is_slow and not was_slow
+
+
 def flag_pit_in_laps(
     timed_laps: Sequence[tuple[int, float]],
     threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> tuple[TimedLap, ...]:
-    """Flag the first lap of each run slower than the median pace by at least threshold_seconds.
-
-    A stop costs time on the in lap and again on the out lap. Only the first
-    slow lap of a run counts, so the out lap is not flagged as a second stop.
-    """
     if threshold_seconds <= 0:
         raise ValueError(f"pit_threshold_seconds must be positive, got {threshold_seconds}")
     if len(timed_laps) < PIT_IN_MIN_LAPS:
@@ -85,37 +88,31 @@ def flag_pit_in_laps(
     was_slow = False
     for lap_number, time_seconds in timed_laps:
         is_slow = time_seconds >= cutoff
-        flagged.append(
-            TimedLap(lap_number=lap_number, time_seconds=time_seconds, is_pit_in=is_slow and not was_slow)
-        )
+        is_pit_in = is_pit_in_of_slow_run(is_slow, was_slow)
+        flagged.append(TimedLap(lap_number=lap_number, time_seconds=time_seconds, is_pit_in=is_pit_in))
         was_slow = is_slow
     return tuple(flagged)
 
 
 def series_from_race_rows(
     label: str,
-    rows: Sequence[tuple[str, str, float, float | None]],
+    rows: Sequence[search.RaceLapRow],
     pit_threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> DriverSeries:
-    """Convert structured race_lap_rows into a DriverSeries of timed race laps."""
     raw_laps = []
-    for name, lap_time, _start, _end in rows:
-        lap_number = parse_race_lap_number(name)
-        if lap_number is None or not lap_time.strip():
+    for row in rows:
+        lap_number = parse_race_lap_number(row.name)
+        lap_time = row.lap_time.strip()
+        if lap_number is None or not lap_time:
             continue
-        time_seconds = search.lap_time_milliseconds(lap_time.strip()) / MILLISECONDS_PER_SECOND
+        time_seconds = search.lap_time_milliseconds(lap_time) / MILLISECONDS_PER_SECOND
         raw_laps.append((lap_number, time_seconds))
     if not raw_laps:
         raise ValueError(f"No timed race laps found for {label}")
     return DriverSeries(label=label, laps=flag_pit_in_laps(raw_laps, pit_threshold_seconds))
 
 
-def fit_lap_trend(laps: Sequence[TimedLap]) -> tuple[float, float] | None:
-    """Return (slope, intercept) fitted across non-pit timed laps, or None if too few.
-
-    The slope is the median slope between every pair of laps (Theil-Sen), so
-    the standing start and an out lap do not tilt the line.
-    """
+def fit_theil_sen_trend(laps: Sequence[TimedLap]) -> LapTrend | None:
     clean_laps = [lap for lap in laps if not lap.is_pit_in]
     if len({lap.lap_number for lap in clean_laps}) < TREND_MIN_LAPS:
         return None
@@ -125,7 +122,7 @@ def fit_lap_trend(laps: Sequence[TimedLap]) -> tuple[float, float] | None:
         if later.lap_number != earlier.lap_number
     )
     intercept = statistics.median(lap.time_seconds - slope * lap.lap_number for lap in clean_laps)
-    return slope, intercept
+    return LapTrend(slope, intercept)
 
 
 def format_axis_lap_time(seconds: float, _position: object = None) -> str:
@@ -192,12 +189,11 @@ def _plot_driver_series(ax, series: DriverSeries, is_trend_shown: bool) -> bool:
             )
 
     if is_trend_shown:
-        trend = fit_lap_trend(series.laps)
+        trend = fit_theil_sen_trend(series.laps)
         if trend is not None:
-            slope, intercept = trend
             clean_numbers = [lap.lap_number for lap in series.laps if not lap.is_pit_in]
             trend_x = [min(clean_numbers), max(clean_numbers)]
-            trend_y = [slope * lap_number + intercept for lap_number in trend_x]
+            trend_y = [trend.slope * lap_number + trend.intercept for lap_number in trend_x]
             ax.plot(
                 trend_x,
                 trend_y,
@@ -216,7 +212,6 @@ def build_lap_time_figure(
     if not series_list:
         raise ValueError("At least one DriverSeries is required to build a plot.")
     figure = Figure(figsize=(PLOT_WIDTH_INCHES, PLOT_HEIGHT_INCHES), dpi=PLOT_DPI)
-    FigureCanvasAgg(figure)
     ax = figure.add_subplot(1, 1, 1)
 
     has_pit_in = False
@@ -269,7 +264,7 @@ def run(
     output_path: str | Path | None = None,
     is_trend_shown: bool = False,
     pit_threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
-    index_race: Callable[[str], list[tuple[str, str, float, float | None]]] = search.index_race_laps,
+    index_race: Callable[[str], list[search.RaceLapRow]] = search.index_race_laps,
 ) -> Path:
     if not video_paths:
         raise ValueError("At least one video path is required.")
