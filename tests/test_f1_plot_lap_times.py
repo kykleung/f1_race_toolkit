@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -69,6 +70,13 @@ def test_flag_pit_in_laps_uses_median_plus_threshold_and_ignores_standing_start(
     assert [lap.is_pit_in for lap in plotter.flag_pit_in_laps(boundary_laps)] == [False, False, True]
 
 
+def test_flag_pit_in_laps_flags_only_the_in_lap_not_the_slow_out_lap_after_it():
+    # Median 80.0 -> cutoff 90.0. Lap 3 is the in lap, lap 4 the slow out lap.
+    laps = [(1, 80.0), (2, 80.0), (3, 95.0), (4, 93.0), (5, 80.0), (6, 80.0)]
+    flagged = plotter.flag_pit_in_laps(laps)
+    assert [lap.is_pit_in for lap in flagged] == [False, False, True, False, False, False]
+
+
 def test_flag_pit_in_laps_does_not_flag_when_fewer_than_minimum_laps():
     short = [(1, 78.0), (2, 110.0)]
     flagged = plotter.flag_pit_in_laps(short)
@@ -94,6 +102,19 @@ def test_fit_lap_trend_excludes_pit_in_laps():
     assert intercept == pytest.approx(80.5)
 
 
+def test_fit_lap_trend_ignores_a_slow_standing_start():
+    laps = (
+        plotter.TimedLap(1, 85.0, False),
+        plotter.TimedLap(2, 80.0, False),
+        plotter.TimedLap(3, 79.5, False),
+        plotter.TimedLap(4, 79.0, False),
+        plotter.TimedLap(5, 78.5, False),
+    )
+    slope, intercept = plotter.fit_lap_trend(laps)
+    assert slope == pytest.approx(-0.5)
+    assert intercept == pytest.approx(81.0)
+
+
 def test_fit_lap_trend_returns_none_with_fewer_than_two_non_pit_laps():
     one_clean = (
         plotter.TimedLap(1, 80.0, False),
@@ -101,6 +122,8 @@ def test_fit_lap_trend_returns_none_with_fewer_than_two_non_pit_laps():
     )
     assert plotter.fit_lap_trend(one_clean) is None
     assert plotter.fit_lap_trend(()) is None
+    repeated_lap = (plotter.TimedLap(1, 80.0, False), plotter.TimedLap(1, 81.0, False))
+    assert plotter.fit_lap_trend(repeated_lap) is None
 
 
 def test_format_axis_lap_time_formats_minutes_and_rounds_cleanly():
@@ -166,6 +189,8 @@ def test_build_lap_time_figure_rejects_empty_series():
 def test_run_writes_valid_png_with_injected_indexer(tmp_path):
     first_video = tmp_path / "jackey.mp4"
     second_video = tmp_path / "keith.mp4"
+    first_video.touch()
+    second_video.touch()
     rows_by_video = {
         str(first_video): sample_race_rows(),
         str(second_video): [
@@ -189,6 +214,7 @@ def test_run_writes_valid_png_with_injected_indexer(tmp_path):
 
 def test_run_respects_explicit_output_path(tmp_path):
     video = tmp_path / "jackey.mp4"
+    video.touch()
     custom_output = tmp_path / "custom_chart.png"
     saved = plotter.run(
         [video],
@@ -200,11 +226,37 @@ def test_run_respects_explicit_output_path(tmp_path):
 
 
 def test_run_propagates_non_race_error_from_indexer(tmp_path):
+    video = tmp_path / "quali.mp4"
+    video.touch()
+
     def reject_quali(path):
         raise ValueError(f"Not a race session: {path}")
 
     with pytest.raises(ValueError, match="Not a race session"):
-        plotter.run([tmp_path / "quali.mp4"], index_race=reject_quali)
+        plotter.run([video], index_race=reject_quali)
+
+
+def test_run_names_the_video_whose_indexing_failed(tmp_path):
+    video = tmp_path / "keith.mp4"
+    video.touch()
+
+    def fail_ffmpeg(_path):
+        raise subprocess.CalledProcessError(1, ["ffmpeg"])
+
+    with pytest.raises(ValueError, match="keith.mp4"):
+        plotter.run([video], index_race=fail_ffmpeg)
+
+
+def test_run_checks_paths_before_indexing(tmp_path):
+    def must_not_index(_path):
+        raise AssertionError("indexed a missing video")
+
+    with pytest.raises(ValueError, match="No video file"):
+        plotter.run([tmp_path / "missing.mp4"], index_race=must_not_index)
+    video = tmp_path / "jackey.mp4"
+    video.touch()
+    with pytest.raises(ValueError, match="Output directory"):
+        plotter.run([video], output_path=tmp_path / "absent" / "out.png", index_race=must_not_index)
 
 
 def test_run_rejects_invalid_arguments():

@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import itertools
 from pathlib import Path
 import re
 import statistics
@@ -13,7 +14,6 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter, MaxNLocator
-import numpy as np
 
 import f1_search_frame as search
 
@@ -70,24 +70,26 @@ def flag_pit_in_laps(
     timed_laps: Sequence[tuple[int, float]],
     threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> tuple[TimedLap, ...]:
-    """Flag race laps slower than the median pace by at least threshold_seconds."""
+    """Flag the first lap of each run slower than the median pace by at least threshold_seconds.
+
+    A stop costs time on the in lap and again on the out lap. Only the first
+    slow lap of a run counts, so the out lap is not flagged as a second stop.
+    """
     if threshold_seconds <= 0:
         raise ValueError(f"pit_threshold_seconds must be positive, got {threshold_seconds}")
     if len(timed_laps) < PIT_IN_MIN_LAPS:
-        return tuple(
-            TimedLap(lap_number=lap_number, time_seconds=time_seconds, is_pit_in=False)
-            for lap_number, time_seconds in timed_laps
+        cutoff = float("inf")
+    else:
+        cutoff = statistics.median(time_seconds for _lap_number, time_seconds in timed_laps) + threshold_seconds
+    flagged = []
+    was_slow = False
+    for lap_number, time_seconds in timed_laps:
+        is_slow = time_seconds >= cutoff
+        flagged.append(
+            TimedLap(lap_number=lap_number, time_seconds=time_seconds, is_pit_in=is_slow and not was_slow)
         )
-    baseline = statistics.median(time_seconds for _lap_number, time_seconds in timed_laps)
-    cutoff = baseline + threshold_seconds
-    return tuple(
-        TimedLap(
-            lap_number=lap_number,
-            time_seconds=time_seconds,
-            is_pit_in=time_seconds >= cutoff,
-        )
-        for lap_number, time_seconds in timed_laps
-    )
+        was_slow = is_slow
+    return tuple(flagged)
 
 
 def series_from_race_rows(
@@ -109,16 +111,21 @@ def series_from_race_rows(
 
 
 def fit_lap_trend(laps: Sequence[TimedLap]) -> tuple[float, float] | None:
-    """Return (slope, intercept) fitted across non-pit timed laps, or None if too few."""
+    """Return (slope, intercept) fitted across non-pit timed laps, or None if too few.
+
+    The slope is the median slope between every pair of laps (Theil-Sen), so
+    the standing start and an out lap do not tilt the line.
+    """
     clean_laps = [lap for lap in laps if not lap.is_pit_in]
-    if len(clean_laps) < TREND_MIN_LAPS:
+    if len({lap.lap_number for lap in clean_laps}) < TREND_MIN_LAPS:
         return None
-    lap_numbers = np.array([lap.lap_number for lap in clean_laps], dtype=float)
-    if np.unique(lap_numbers).size < TREND_MIN_LAPS:
-        return None
-    times = np.array([lap.time_seconds for lap in clean_laps], dtype=float)
-    slope, intercept = np.polyfit(lap_numbers, times, 1)
-    return float(slope), float(intercept)
+    slope = statistics.median(
+        (later.time_seconds - earlier.time_seconds) / (later.lap_number - earlier.lap_number)
+        for earlier, later in itertools.combinations(clean_laps, 2)
+        if later.lap_number != earlier.lap_number
+    )
+    intercept = statistics.median(lap.time_seconds - slope * lap.lap_number for lap in clean_laps)
+    return slope, intercept
 
 
 def format_axis_lap_time(seconds: float, _position: object = None) -> str:
@@ -141,6 +148,15 @@ def default_output_path(video_paths: Sequence[str | Path]) -> Path:
 
 def series_label(video_path: str | Path) -> str:
     return Path(video_path).stem
+
+
+def require_paths_exist(video_paths: Sequence[str | Path], output_path: str | Path) -> None:
+    for video_path in video_paths:
+        if not Path(video_path).is_file():
+            raise ValueError(f"No video file at {video_path}")
+    output_directory = Path(output_path).parent
+    if not output_directory.is_dir():
+        raise ValueError(f"Output directory {output_directory} does not exist")
 
 
 def _plot_driver_series(ax, series: DriverSeries, is_trend_shown: bool) -> bool:
@@ -260,16 +276,15 @@ def run(
     if pit_threshold_seconds <= 0:
         raise ValueError(f"pit_threshold_seconds must be positive, got {pit_threshold_seconds}")
     target = Path(output_path) if output_path is not None else default_output_path(video_paths)
+    require_paths_exist(video_paths, target)
     series_list = []
     for video_path in video_paths:
-        rows = index_race(str(video_path))
-        series_list.append(
-            series_from_race_rows(
-                series_label(video_path),
-                rows,
-                pit_threshold_seconds=pit_threshold_seconds,
-            )
-        )
+        try:
+            rows = index_race(str(video_path))
+            series = series_from_race_rows(series_label(video_path), rows, pit_threshold_seconds)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            raise ValueError(search.failure_message(error, str(video_path))) from error
+        series_list.append(series)
     return write_lap_time_plot(series_list, target, is_trend_shown=is_trend_shown)
 
 
@@ -291,7 +306,7 @@ def main():
     parser.add_argument(
         "--trend",
         action="store_true",
-        help="Draw a linear trend line per recording fitted to non-pit timed laps.",
+        help="Draw a Theil-Sen trend line per recording fitted to non-pit timed laps.",
     )
     parser.add_argument(
         "--pit-threshold",
@@ -307,7 +322,7 @@ def main():
             is_trend_shown=args.trend,
             pit_threshold_seconds=args.pit_threshold,
         )
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1) from error
     print(f"Wrote lap-time plot to {saved_path}")
