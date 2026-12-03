@@ -35,6 +35,12 @@ A race uses the same index. The counter reads `LAP 12 / 39`, and the formation l
 
 Indexing reads keyframes of that label, then decodes only the few seconds around each change. A full qualifying file finishes in a few seconds.
 
+`f1_plot_lap_times.py` indexes race recordings the same way and writes a PNG of their lap times, one line per file:
+
+```bash
+python f1_plot_lap_times.py jackey.mp4 keith.mp4 --trend --output R07_Imola_race_lap_times.png
+```
+
 2. Encode with the left file at 0 and the right file at `right_sync - left_sync`. Typical flags are `--stereo-pan` and `--auto-balance`.
 
 ```bash

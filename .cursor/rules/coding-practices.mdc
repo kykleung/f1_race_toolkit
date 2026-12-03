@@ -50,6 +50,6 @@ Adapted from igloo's C++ practices for this script repo.
 
 - Line length is 120. The setting lives in `pyproject.toml`.
 - Indent with 4 spaces.
-- Runtime Python packages are `opencv-python`, `numpy`, `Pillow`, and `moviepy`, listed in `requirements.txt`.
+- Runtime Python packages are `opencv-python`, `numpy`, `Pillow`, `moviepy`, and `matplotlib`, listed in `requirements.txt`.
 - ffmpeg, ffprobe, and yt-dlp are system tools. Leave them out of `requirements.txt`.
 - The interpreter pin is `.python-version`.
