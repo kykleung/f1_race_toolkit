@@ -3,6 +3,7 @@ import concurrent.futures
 import queue
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -209,6 +210,8 @@ RED_DROP_HOLD_FRAMES = 2
 RACE_FORMATION_KIND = "formation"
 RACE_LAP_KIND = "lap"
 RACE_COOLDOWN_KIND = "cool down"
+RACE_FINISH_GONE_SECONDS = 10.0
+RACE_FINISH_HOLD_MIN_EXCESS_MS = 3_000
 RUNNING_LAP_CLOCK_STATES = frozenset({"long", "short", "mid"})
 
 RACE_DIGIT_TEMPLATE_ROWS = {
@@ -1071,7 +1074,7 @@ def _most_common_latest_milliseconds(candidates):
     return candidates[-1]
 
 
-def choose_official_hot_lap_time(ocr_texts, video_ms):
+def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
     matched = []
     held = []
     opening = []
@@ -1092,7 +1095,7 @@ def choose_official_hot_lap_time(ocr_texts, video_ms):
             opening.append(parsed)
     if matched:
         return format_clock_milliseconds(_most_common_latest_milliseconds(matched))
-    if held:
+    if held and allow_held:
         return format_clock_milliseconds(_most_common_latest_milliseconds(held))
     if len(opening) >= 2:
         return format_clock_milliseconds(_most_common_latest_milliseconds(opening))
@@ -1424,22 +1427,29 @@ def overlay_time_texts(raw_frames, crop, tesseract_path):
     return [ocr_overlay_time(image, tesseract_path) for image in chosen]
 
 
-def official_hot_lap_label(video_path, crop, end_seconds, video_ms, tesseract_path):
+def official_hot_lap_label(video_path, crop, end_seconds, video_ms, tesseract_path, allow_held=True):
     window_start = max(0.0, end_seconds - OVERLAY_TIME_LOOKBACK_SECONDS)
     window_end = end_seconds + OVERLAY_TIME_LOOKAHEAD_SECONDS
     raw_frames, _times = read_span_crop(video_path, crop, window_start, window_end)
     texts = overlay_time_texts(raw_frames, crop, tesseract_path)
-    return choose_official_hot_lap_time(texts, video_ms)
+    return choose_official_hot_lap_time(texts, video_ms, allow_held)
 
 
-def with_overlay_hot_lap_times(video_path, entries, spans, crop, progress=None):
+def with_overlay_hot_lap_times(video_path, entries, spans, crop, progress=None, unheld_starts=()):
+    """Replace each span's label with the overlay lap time read at its end.
+
+    Spans whose start is in `unheld_starts` only take an overlay read that
+    agrees with the video gap, never one the overlay held from earlier.
+    """
     tesseract_path = shutil.which("tesseract")
     if tesseract_path is None or not spans:
         return entries
     jobs = [
         lambda start=start, end=end, video_ms=video_ms: (
             start,
-            official_hot_lap_label(video_path, crop, end, video_ms, tesseract_path),
+            official_hot_lap_label(
+                video_path, crop, end, video_ms, tesseract_path, start not in unheld_starts,
+            ),
         )
         for start, end, video_ms in spans
     ]
@@ -1982,14 +1992,20 @@ class RaceLapRow(NamedTuple):
     end: float | None
 
 
-def race_lap_rows(events):
-    """Return (name, lap time, start, end) for the formation lap and each race lap."""
+def race_lap_rows(events, finish_end=None):
+    """Return (name, lap time, start, end) for the formation lap and each race lap.
+
+    `finish_end` is when the final lap's clock last ran. The lap before the
+    cool down ends there instead of at the cool down event.
+    """
     rows = []
     for index, (time_seconds, kind) in enumerate(events):
         end = None
         for later_time, later_kind in events[index + 1:]:
             if later_kind != RACE_FORMATION_KIND:
                 end = later_time
+                if later_kind == RACE_COOLDOWN_KIND and finish_end is not None:
+                    end = finish_end
                 break
         if kind in (RACE_FORMATION_KIND, RACE_COOLDOWN_KIND) or end is None:
             rows.append(RaceLapRow(race_lap_name(kind), "", time_seconds, end))
@@ -2058,20 +2074,43 @@ def refine_race_bracket(video_path, bracket, crop):
     return advancing_race_holds(zip(times, readings, strict=True), highest, formation_seen)
 
 
+def final_lap_may_hold(final_ms, other_lap_ms):
+    """Trust a held overlay on the final lap only when its video gap runs long.
+
+    A clock that ran up to the finish leaves a race-length gap, so a held read
+    there is an OCR slip such as a 9 read as 3. A finish screen that froze the
+    clock stretches the gap well past the race's usual lap.
+    """
+    if not other_lap_ms:
+        return True
+    return final_ms - statistics.median(other_lap_ms) > RACE_FINISH_HOLD_MIN_EXCESS_MS
+
+
 def apply_official_race_times(video_path, rows, crop, progress=None):
-    spans = [
+    final_start = None
+    for row, following in zip(rows, rows[1:]):
+        if following.name == RACE_COOLDOWN_KIND:
+            final_start = row.start
+    timed = [
         (row.start, row.end, int(round(row.end * 1000)) - int(round(row.start * 1000)))
         for row in rows
         if row.lap_time and row.end is not None
     ]
-    if not spans:
+    if not timed:
         return rows
+    other_lap_ms = [video_ms for start, _end, video_ms in timed if start != final_start]
+    unheld_starts = {
+        start
+        for start, _end, video_ms in timed
+        if start == final_start and not final_lap_may_hold(video_ms, other_lap_ms)
+    }
     labelled = with_overlay_hot_lap_times(
         video_path,
         [(row.lap_time, row.start) for row in rows if row.end is not None and row.lap_time],
-        spans,
+        timed,
         crop,
         progress,
+        unheld_starts,
     )
     official = {start: label for label, start in labelled}
     return [row._replace(lap_time=official.get(row.start, row.lap_time)) for row in rows]
@@ -2105,13 +2144,17 @@ def cool_down_time(frames):
 def cool_down_bracket(timer_samples, earliest):
     """Return the span from the last running lap clock to the sample after it.
 
-    The clock has to stay gone through the end of the recording. An earlier
-    gap that the clock comes back from is not the finish.
+    The finish is the first time after `earliest` that the clock leaves and
+    stays gone for RACE_FINISH_GONE_SECONDS, or through the end of the
+    recording. A shorter gap the clock comes back from is not the finish, and
+    post-race HUD that looks like a clock later on does not move it.
     """
     last_clock = None
     departed = None
     for time_seconds, state in timer_samples:
         if state in RUNNING_LAP_CLOCK_STATES:
+            if departed is not None and time_seconds - departed >= RACE_FINISH_GONE_SECONDS:
+                return last_clock, departed
             last_clock = time_seconds
             departed = None
             continue
@@ -2119,20 +2162,42 @@ def cool_down_bracket(timer_samples, earliest):
             continue
         if departed is None:
             departed = time_seconds
-    if last_clock is None or departed is None or last_clock < earliest:
-        return None
-    if departed <= last_clock:
+    if departed is None:
         return None
     return last_clock, departed
 
 
-def refine_cool_down(video_path, bracket, crop):
+class RaceFinish(NamedTuple):
+    lap_end: float
+    cool_down: float
+
+
+def race_finish(frames):
+    """Return when the final lap's clock last ran and when it was first gone.
+
+    The lap ends on the frame before the clock leaves, or before the finish
+    screen restarts it long to short, whichever comes first.
+    """
+    frames = list(frames)
+    cool_down = cool_down_time(frames)
+    if cool_down is None:
+        return None
+    restart = timer_restart_time(frames)
+    boundary = cool_down if restart is None else min(restart, cool_down)
+    lap_end = max(
+        (time_seconds for time_seconds, _state in frames if time_seconds < boundary),
+        default=boundary,
+    )
+    return RaceFinish(lap_end, cool_down)
+
+
+def refine_race_finish(video_path, bracket, crop):
     start, end = bracket
     if end <= start:
         return None
     raw_frames, times = read_span_crop(video_path, crop, start, end)
     states = timer_states_from_raw(raw_frames, crop)
-    return cool_down_time(zip(times, states, strict=True))
+    return race_finish(zip(times, states, strict=True))
 
 
 def with_cool_down(events, cool_down_at):
@@ -2170,13 +2235,14 @@ def race_rows_from_samples(video_path, samples, progress=None):
         if 0 <= time_seconds <= samples.duration
     ]
     final_laps = [time_seconds for time_seconds, kind in events if isinstance(kind, int)]
+    finish = None
     if final_laps:
         if progress is not None:
             progress(index_progress_message(0, None, "Finding cool down"))
         bracket = cool_down_bracket(samples.timer_samples, final_laps[-1])
-        cool_down_at = refine_cool_down(video_path, bracket, timer_crop) if bracket else None
-        events = with_cool_down(events, cool_down_at)
-    rows = race_lap_rows(events)
+        finish = refine_race_finish(video_path, bracket, timer_crop) if bracket else None
+        events = with_cool_down(events, finish.cool_down if finish else None)
+    rows = race_lap_rows(events, finish.lap_end if finish else None)
     return apply_official_race_times(video_path, rows, samples.overlay_crop, progress)
 
 

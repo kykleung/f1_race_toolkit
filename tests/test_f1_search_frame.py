@@ -699,6 +699,51 @@ def test_cool_down_bracket_is_the_clock_that_does_not_come_back():
     assert search.cool_down_bracket([(1.0, "long"), (2.0, "mid")], earliest=0.0) is None
 
 
+def test_cool_down_bracket_is_the_first_long_absence_not_a_late_flicker():
+    samples = [
+        (2659.2, "long"),
+        (2664.7, "absent"),
+        (2670.2, "long"),
+        (2675.3, "absent"),
+        (2681.2, "other"),
+        (2708.7, "long"),
+        (2714.2, "absent"),
+        (2752.8, "mid"),
+        (2758.3, "other"),
+        (2785.8, "absent"),
+    ]
+    assert search.cool_down_bracket(samples, earliest=2597.7) == (2670.2, 2675.3)
+
+
+def test_race_finish_ends_the_lap_before_the_finish_screen_restarts_the_clock():
+    frames = [(2672.0, "long"), (2672.1, "long")]
+    frames.extend((2672.2 + index / 10, "short") for index in range(search.LAP_DIGIT_HOLD_FRAMES))
+    frames.extend((2675.1 + index / 10, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES))
+    assert search.race_finish(frames) == (2672.1, 2675.1)
+    clock_leaves = [(2833.6, "long"), (2833.7, "long")]
+    clock_leaves.extend((2833.8 + index / 10, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES))
+    assert search.race_finish(clock_leaves) == (2833.7, 2833.8)
+    assert search.race_finish([(1.0, "long"), (1.1, "absent")]) is None
+
+
+def test_final_race_lap_is_timed_to_the_last_running_clock():
+    events = [(20.0, 1), (95.5, 2), (172.0, "cool down")]
+    rows = search.race_lap_rows(events, finish_end=165.0)
+    assert rows[-2] == ("lap  2", "1:09.500", 95.5, 165.0)
+    assert rows[-1] == ("cool down", "", 172.0, None)
+
+
+def test_final_lap_rejects_a_held_misread_unless_its_gap_runs_long():
+    texts = ["1:03.606"] * 6
+    assert search.choose_official_hot_lap_time(texts, 69_703) == "1:03.606"
+    assert search.choose_official_hot_lap_time(texts, 69_703, allow_held=False) is None
+    assert search.choose_official_hot_lap_time(["1:09.606"], 69_650, allow_held=False) == "1:09.606"
+    laps = [68_500, 69_100, 69_400]
+    assert not search.final_lap_may_hold(69_703, laps)
+    assert search.final_lap_may_hold(74_374, laps)
+    assert search.final_lap_may_hold(74_374, [])
+
+
 def test_cool_down_time_is_the_first_frame_the_lap_clock_stays_gone():
     frames = [(0.0, "long")]
     frames.extend((0.1 + index / 50, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES - 1))
