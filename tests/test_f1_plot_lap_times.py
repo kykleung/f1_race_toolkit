@@ -169,7 +169,7 @@ def test_build_lap_time_figure_puts_race_pace_out_markers_on_top_panel():
     out_lap = series.laps[4]
     assert out_lap.time_seconds < axis_break.pit_low
     assert plotter.pit_marker_display_seconds(out_lap, series, axis_break) == pytest.approx(
-        series.laps[3].time_seconds
+        series.laps[3].time_seconds - plotter.PIT_OUT_DISPLAY_OFFSET_SECONDS
     )
 
     figure = plotter.build_lap_time_figure([series])

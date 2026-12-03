@@ -42,6 +42,8 @@ PIT_OUT_MARKER = "s"
 PIT_IN_ANNOTATION = "PIT IN"
 PIT_OUT_ANNOTATION = "PIT OUT"
 PIT_ANNOTATION_OFFSET_PT = 7
+PIT_OUT_ANNOTATION_OFFSET_PT = -11
+PIT_OUT_DISPLAY_OFFSET_SECONDS = 1.5
 PIT_ANNOTATION_FONT_SIZE = 8
 PIT_LEGEND_COLOUR = "black"
 PIT_IN_LEGEND_LABEL = "Pit-in lap"
@@ -212,7 +214,7 @@ def pit_marker_display_seconds(
     series: DriverSeries,
     axis_break: YAxisBreak | None,
 ) -> float:
-    """Y for pit markers. Race-pace out-laps share the paired in-lap height on a broken axis."""
+    """Y for pit markers. Race-pace out-laps sit just under the paired in-lap on a broken axis."""
     if axis_break is None:
         return lap.time_seconds
     if axis_break.pit_low <= lap.time_seconds <= axis_break.pit_high:
@@ -220,7 +222,7 @@ def pit_marker_display_seconds(
     if lap.pit_role == "out":
         paired_in = _paired_pit_in_lap(series, lap)
         if paired_in is not None:
-            return paired_in.time_seconds
+            return max(axis_break.pit_low, paired_in.time_seconds - PIT_OUT_DISPLAY_OFFSET_SECONDS)
     return axis_break.pit_low
 
 
@@ -253,14 +255,16 @@ def _plot_pit_markers(
             zorder=PIT_MARKER_ZORDER,
         )
         if annotate:
+            offset_pt = PIT_ANNOTATION_OFFSET_PT if role == "in" else PIT_OUT_ANNOTATION_OFFSET_PT
+            vertical_align = "bottom" if role == "in" else "top"
             for lap, display_y in zip(pit_laps, display_times, strict=True):
                 ax.annotate(
                     annotation,
                     xy=(lap.lap_number, display_y),
-                    xytext=(0, PIT_ANNOTATION_OFFSET_PT),
+                    xytext=(0, offset_pt),
                     textcoords="offset points",
                     ha="center",
-                    va="bottom",
+                    va=vertical_align,
                     fontsize=PIT_ANNOTATION_FONT_SIZE,
                     color=series_colour,
                 )
