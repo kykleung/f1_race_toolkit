@@ -155,7 +155,10 @@ def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     ]
     assert [text.get_text() for text in ax_bottom.texts] == [plotter.PIT_IN_ANNOTATION]
     assert ax_bottom.get_xlim()[0] == 0
-    assert ax_bottom.get_xlim()[1] == max(lap.lap_number for lap in jackey.laps)
+    max_lap = max(lap.lap_number for lap in jackey.laps)
+    assert ax_bottom.get_xlim()[1] == max_lap
+    assert all(0 <= tick <= max_lap for tick in ax_bottom.get_xticks())
+    assert ax_bottom.get_xticks()[-1] == max_lap
 
 
 def test_build_lap_time_figure_keeps_race_pace_in_markers_on_true_y():

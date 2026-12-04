@@ -715,6 +715,26 @@ def test_cool_down_bracket_is_the_first_long_absence_not_a_late_flicker():
     assert search.cool_down_bracket(samples, earliest=2597.7) == (2670.2, 2675.3)
 
 
+def test_cool_down_bracket_uses_a_long_sample_gap_before_post_race_clock_hud():
+    samples = [
+        (3429.927, "long"),
+        (3446.443, "other"),
+        (3451.948, "long"),
+        (3457.454, "other"),
+        (3461.308, "absent"),
+    ]
+    assert search.cool_down_bracket(samples, earliest=3360.6) == (3429.927, 3446.443)
+
+
+def test_race_finish_refine_bracket_looks_back_past_post_race_clock_hud():
+    earliest = 3360.6
+    assert search.race_finish_refine_bracket((3451.9485, 3457.454), earliest) == (
+        3451.9485 - search.RACE_FINISH_REFINE_LOOKBACK_SECONDS,
+        3457.454,
+    )
+    assert search.race_finish_refine_bracket((3370.0, 3380.0), earliest) == (earliest, 3380.0)
+
+
 def test_race_finish_ends_the_lap_before_the_finish_screen_restarts_the_clock():
     frames = [(2672.0, "long"), (2672.1, "long")]
     frames.extend((2672.2 + index / 10, "short") for index in range(search.LAP_DIGIT_HOLD_FRAMES))

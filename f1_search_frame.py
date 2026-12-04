@@ -212,6 +212,7 @@ RACE_LAP_KIND = "lap"
 RACE_COOLDOWN_KIND = "cool down"
 RACE_FINISH_GONE_SECONDS = 10.0
 RACE_FINISH_HOLD_MIN_EXCESS_MS = 3_000
+RACE_FINISH_REFINE_LOOKBACK_SECONDS = 25.0
 RUNNING_LAP_CLOCK_STATES = frozenset({"long", "short", "mid"})
 
 RACE_DIGIT_TEMPLATE_ROWS = {
@@ -2148,6 +2149,11 @@ def cool_down_bracket(timer_samples, earliest):
     stays gone for RACE_FINISH_GONE_SECONDS, or through the end of the
     recording. A shorter gap the clock comes back from is not the finish, and
     post-race HUD that looks like a clock later on does not move it.
+
+    Coarse session samples can skip the whole absence. A gap of at least
+    RACE_FINISH_GONE_SECONDS between the last running clock and the next
+    non-running sample is treated as that finish, so a later penalty banner
+    that looks like a lap clock cannot pull the bracket forward.
     """
     last_clock = None
     departed = None
@@ -2162,6 +2168,8 @@ def cool_down_bracket(timer_samples, earliest):
             continue
         if departed is None:
             departed = time_seconds
+            if departed - last_clock >= RACE_FINISH_GONE_SECONDS:
+                return last_clock, departed
     if departed is None:
         return None
     return last_clock, departed
@@ -2189,6 +2197,17 @@ def race_finish(frames):
         default=boundary,
     )
     return RaceFinish(lap_end, cool_down)
+
+
+def race_finish_refine_bracket(bracket, earliest):
+    """Widen a coarse cool-down bracket so refine can see the true finish.
+
+    Session timer samples are sparse. A post-race penalty banner that looks
+    like a lap clock can push the bracket a few seconds past the finish, so
+    refine starts earlier — back to `earliest` at most.
+    """
+    start, end = bracket
+    return max(earliest, start - RACE_FINISH_REFINE_LOOKBACK_SECONDS), end
 
 
 def refine_race_finish(video_path, bracket, crop):
@@ -2239,8 +2258,14 @@ def race_rows_from_samples(video_path, samples, progress=None):
     if final_laps:
         if progress is not None:
             progress(index_progress_message(0, None, "Finding cool down"))
-        bracket = cool_down_bracket(samples.timer_samples, final_laps[-1])
-        finish = refine_race_finish(video_path, bracket, timer_crop) if bracket else None
+        earliest = final_laps[-1]
+        bracket = cool_down_bracket(samples.timer_samples, earliest)
+        if bracket is not None:
+            finish = refine_race_finish(
+                video_path,
+                race_finish_refine_bracket(bracket, earliest),
+                timer_crop,
+            )
         events = with_cool_down(events, finish.cool_down if finish else None)
     rows = race_lap_rows(events, finish.lap_end if finish else None)
     return apply_official_race_times(video_path, rows, samples.overlay_crop, progress)

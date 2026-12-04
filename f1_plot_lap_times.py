@@ -280,6 +280,10 @@ def _style_lap_axis(ax, *, show_xlabel: bool) -> None:
 def _apply_lap_xlim(ax, series_list: Sequence[DriverSeries]) -> None:
     max_lap = max(lap.lap_number for series in series_list for lap in series.laps)
     ax.set_xlim(0, max_lap)
+    ticks = [int(tick) for tick in ax.get_xticks() if 0 <= tick <= max_lap]
+    if not ticks or ticks[-1] != max_lap:
+        ticks.append(max_lap)
+    ax.set_xticks(ticks)
 
 
 def _add_pit_legend(ax, has_pit_in: bool, has_pit_out: bool) -> None:
@@ -350,8 +354,8 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
         ax.set_ylabel("Lap time")
         _style_lap_axis(ax, show_xlabel=True)
         ax.margins(y=PLOT_Y_MARGIN)
-        _apply_lap_xlim(ax, series_list)
         _add_pit_legend(ax, has_pit_in, has_pit_out)
+        _apply_lap_xlim(ax, series_list)
         figure.tight_layout()
         return figure
 
@@ -379,7 +383,6 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
 
     ax_top.set_ylim(axis_break.pit_low, axis_break.pit_high)
     ax_bottom.set_ylim(axis_break.race_low, axis_break.race_high)
-    _apply_lap_xlim(ax_bottom, series_list)
     figure.suptitle(PLOT_TITLE)
     figure.supylabel("Lap time")
     _style_lap_axis(ax_top, show_xlabel=False)
@@ -390,6 +393,7 @@ def build_lap_time_figure(series_list: Sequence[DriverSeries]) -> Figure:
     ax_bottom.xaxis.tick_bottom()
     _draw_axis_break_marks(ax_top, ax_bottom)
     _add_pit_legend(ax_bottom, has_pit_in, has_pit_out)
+    _apply_lap_xlim(ax_bottom, series_list)
     figure.subplots_adjust(hspace=BROKEN_AXIS_HSPACE, top=0.9, left=0.1)
     return figure
 
