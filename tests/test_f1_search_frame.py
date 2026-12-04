@@ -771,12 +771,13 @@ def test_choose_official_prefers_held_repair_when_video_gap_includes_a_pause():
 
 
 def test_choose_overlay_ocr_frames_samples_earlier_holds_for_wide_windows():
-    frames = list(range(20))
+    frames = list(range(40))
     assert search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_OCR_LIMIT) == frames[-6:]
     chosen = search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_PAUSE_OCR_LIMIT)
     assert chosen[-search.OVERLAY_TIME_OCR_LIMIT:] == frames[-search.OVERLAY_TIME_OCR_LIMIT:]
     assert chosen[0] == 0
     assert len(chosen) == search.OVERLAY_TIME_PAUSE_OCR_LIMIT
+    assert chosen[1] < frames[-search.OVERLAY_TIME_OCR_LIMIT]
 
 
 def test_cool_down_time_is_the_first_frame_the_lap_clock_stays_gone():
