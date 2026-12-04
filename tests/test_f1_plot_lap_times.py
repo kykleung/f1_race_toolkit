@@ -149,16 +149,14 @@ def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     assert "keith" in legend_labels
     assert plotter.PIT_IN_LEGEND_LABEL in legend_labels
     assert plotter.PIT_OUT_LEGEND_LABEL in legend_labels
-    pit_annotations = [text.get_text() for text in ax_top.texts]
-    assert pit_annotations == [
-        plotter.PIT_IN_ANNOTATION,
+    assert [text.get_text() for text in ax_top.texts] == [
         plotter.PIT_OUT_ANNOTATION,
         plotter.PIT_OUT_ANNOTATION,
     ]
-    assert list(ax_bottom.texts) == []
+    assert [text.get_text() for text in ax_bottom.texts] == [plotter.PIT_IN_ANNOTATION]
 
 
-def test_build_lap_time_figure_puts_race_pace_in_markers_on_top_panel():
+def test_build_lap_time_figure_keeps_race_pace_in_markers_on_true_y():
     rows = [
         search.RaceLapRow("lap  1", "1:20.000", 10.0, 90.0),
         search.RaceLapRow("lap  2", "1:17.000", 90.0, 167.0),
@@ -172,17 +170,19 @@ def test_build_lap_time_figure_puts_race_pace_in_markers_on_top_panel():
     assert axis_break is not None
     in_lap = series.laps[2]
     assert in_lap.time_seconds < axis_break.pit_low
-    assert plotter.pit_marker_display_seconds(in_lap, series, axis_break) == pytest.approx(
-        series.laps[3].time_seconds - plotter.PIT_IN_DISPLAY_OFFSET_SECONDS
-    )
 
     figure = plotter.build_lap_time_figure([series])
     ax_top, ax_bottom = figure.axes
-    assert [text.get_text() for text in ax_top.texts] == [
-        plotter.PIT_IN_ANNOTATION,
-        plotter.PIT_OUT_ANNOTATION,
+    assert [text.get_text() for text in ax_top.texts] == [plotter.PIT_OUT_ANNOTATION]
+    assert [text.get_text() for text in ax_bottom.texts] == [plotter.PIT_IN_ANNOTATION]
+    in_markers = [
+        line
+        for line in ax_bottom.lines
+        if line.get_marker() == plotter.PIT_IN_MARKER
+        and list(line.get_xdata()) == [in_lap.lap_number]
     ]
-    assert list(ax_bottom.texts) == []
+    assert len(in_markers) == 1
+    assert in_markers[0].get_ydata()[0] == pytest.approx(in_lap.time_seconds)
 
 
 def test_build_lap_time_figure_omits_pit_legend_when_no_pit_laps():
