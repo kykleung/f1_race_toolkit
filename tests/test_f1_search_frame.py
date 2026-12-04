@@ -764,6 +764,21 @@ def test_final_lap_rejects_a_held_misread_unless_its_gap_runs_long():
     assert search.final_lap_may_hold(74_374, [])
 
 
+def test_choose_official_prefers_held_repair_when_video_gap_includes_a_pause():
+    texts = ["1:44.763", "1:34.763", "1:34.763", "1:44.763"]
+    assert search.choose_official_hot_lap_time(texts, 104_763) == "1:34.763"
+    assert search.choose_official_hot_lap_time(texts, 104_763, allow_held=False) == "1:44.763"
+
+
+def test_choose_overlay_ocr_frames_samples_earlier_holds_for_wide_windows():
+    frames = list(range(20))
+    assert search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_OCR_LIMIT) == frames[-6:]
+    chosen = search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_PAUSE_OCR_LIMIT)
+    assert chosen[-search.OVERLAY_TIME_OCR_LIMIT:] == frames[-search.OVERLAY_TIME_OCR_LIMIT:]
+    assert chosen[0] == 0
+    assert len(chosen) == search.OVERLAY_TIME_PAUSE_OCR_LIMIT
+
+
 def test_cool_down_time_is_the_first_frame_the_lap_clock_stays_gone():
     frames = [(0.0, "long")]
     frames.extend((0.1 + index / 50, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES - 1))

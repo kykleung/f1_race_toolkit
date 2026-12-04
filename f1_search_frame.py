@@ -82,6 +82,11 @@ OVERLAY_TIME_HOLD_MAX_MS = 10_000
 OVERLAY_TIME_OCR_LIMIT = 6
 OVERLAY_TIME_INK_MIN = 150
 OVERLAY_TIME_PATTERN = re.compile(r"^(\d):(\d{2})\.(\d{3})\d?$")
+OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS = 15.0
+OVERLAY_TIME_PAUSE_OCR_LIMIT = 24
+RACE_PAUSE_EXCESS_MS = 8_000
+OVERLAY_TENS_REPAIR_DIGITS = ("4", "5")
+OVERLAY_TENS_REPAIR_TARGET = "3"
 
 LAP_DIGIT_TEMPLATE_ROWS = {
     0: (
@@ -1037,24 +1042,38 @@ def parse_overlay_clock(text):
     return minutes * 60_000 + seconds * 1000 + milliseconds
 
 
+def overlay_clock_text(parsed_ms):
+    minutes, remainder = divmod(parsed_ms, 60_000)
+    seconds, milliseconds = divmod(remainder, 1000)
+    return f"{minutes}:{seconds:02d}.{milliseconds:03d}"
+
+
+def overlay_tens_digit_repairs(parsed_ms):
+    """Yield shorter clocks from misread 4/5 digits that should have been 3."""
+    chars = list(overlay_clock_text(parsed_ms))
+    repairs = []
+    for index, char in enumerate(chars):
+        if char not in OVERLAY_TENS_REPAIR_DIGITS:
+            continue
+        trial = chars.copy()
+        trial[index] = OVERLAY_TENS_REPAIR_TARGET
+        trial_ms = parse_overlay_clock("".join(trial))
+        if trial_ms is not None and trial_ms < parsed_ms:
+            repairs.append(trial_ms)
+    return repairs
+
+
 def match_overlay_to_video(parsed_ms, video_ms):
     """Keep an overlay read that agrees with the video gap, repairing a 3 read as 4 or 5."""
     if parsed_ms is None:
         return None
     if abs(parsed_ms - video_ms) <= OVERLAY_TIME_TOLERANCE_MS:
         return parsed_ms
-    minutes, remainder = divmod(parsed_ms, 60_000)
-    seconds, milliseconds = divmod(remainder, 1000)
-    chars = list(f"{minutes}:{seconds:02d}.{milliseconds:03d}")
-    repaired = []
-    for index, char in enumerate(chars):
-        if char not in "45":
-            continue
-        trial = chars.copy()
-        trial[index] = "3"
-        trial_ms = parse_overlay_clock("".join(trial))
-        if trial_ms is not None and abs(trial_ms - video_ms) <= OVERLAY_TIME_TOLERANCE_MS:
-            repaired.append(trial_ms)
+    repaired = [
+        trial_ms
+        for trial_ms in overlay_tens_digit_repairs(parsed_ms)
+        if abs(trial_ms - video_ms) <= OVERLAY_TIME_TOLERANCE_MS
+    ]
     if len(repaired) == 1:
         return repaired[0]
     return None
@@ -1076,12 +1095,22 @@ def _most_common_latest_milliseconds(candidates):
 
 
 def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
+    """Pick an overlay lap time, preferring a held clock when the video gap includes a pause.
+
+    A warning/resume can freeze the top-right clock while wall time keeps growing.
+    OCR then often shows both the real held time (1:34.x) and a 4/5 misread that
+    matches the inflated gap (1:44.x). Prefer the shorter reading when it appears
+    in the same OCR window.
+    """
     matched = []
     held = []
     opening = []
+    parsed_reads = []
     for text in ocr_texts:
         first = text.strip().split()
         parsed = parse_overlay_clock(first[0]) if first else None
+        if parsed is not None:
+            parsed_reads.append(parsed)
         hit = match_overlay_to_video(parsed, video_ms)
         if hit is not None:
             matched.append(hit)
@@ -1095,7 +1124,16 @@ def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
         if parsed > video_ms:
             opening.append(parsed)
     if matched:
-        return format_clock_milliseconds(_most_common_latest_milliseconds(matched))
+        best_matched = _most_common_latest_milliseconds(matched)
+        if allow_held:
+            repair_hits = [
+                repair
+                for repair in overlay_tens_digit_repairs(best_matched)
+                if repair in parsed_reads or repair in held
+            ]
+            if repair_hits:
+                return format_clock_milliseconds(_most_common_latest_milliseconds(repair_hits))
+        return format_clock_milliseconds(best_matched)
     if held and allow_held:
         return format_clock_milliseconds(_most_common_latest_milliseconds(held))
     if len(opening) >= 2:
@@ -1415,7 +1453,27 @@ def ocr_overlay_time(bgr, tesseract_path):
     return words[0] if words else ""
 
 
-def overlay_time_texts(raw_frames, crop, tesseract_path):
+def choose_overlay_ocr_frames(bright_frames, limit):
+    """Keep the newest frames, and when the window is long also sample earlier holds."""
+    if limit <= 0 or len(bright_frames) <= limit:
+        return list(bright_frames)
+    if limit == OVERLAY_TIME_OCR_LIMIT:
+        return bright_frames[-limit:]
+    newest_count = min(OVERLAY_TIME_OCR_LIMIT, limit)
+    newest = bright_frames[-newest_count:]
+    earlier = bright_frames[:-newest_count]
+    earlier_budget = limit - len(newest)
+    if earlier_budget <= 0 or not earlier:
+        return newest
+    if len(earlier) <= earlier_budget:
+        sampled_earlier = earlier
+    else:
+        step = len(earlier) / earlier_budget
+        sampled_earlier = [earlier[min(len(earlier) - 1, int(index * step))] for index in range(earlier_budget)]
+    return sampled_earlier + newest
+
+
+def overlay_time_texts(raw_frames, crop, tesseract_path, limit=OVERLAY_TIME_OCR_LIMIT):
     crop_width, crop_height, _, _ = crop
     bright_frames = []
     for data in raw_frames:
@@ -1424,19 +1482,43 @@ def overlay_time_texts(raw_frames, crop, tesseract_path):
         if int(np.count_nonzero(gray > OVERLAY_TIME_THRESHOLD)) < OVERLAY_TIME_INK_MIN:
             continue
         bright_frames.append(image.copy())
-    chosen = bright_frames[-OVERLAY_TIME_OCR_LIMIT:]
+    chosen = choose_overlay_ocr_frames(bright_frames, limit)
     return [ocr_overlay_time(image, tesseract_path) for image in chosen]
 
 
-def official_hot_lap_label(video_path, crop, end_seconds, video_ms, tesseract_path, allow_held=True):
-    window_start = max(0.0, end_seconds - OVERLAY_TIME_LOOKBACK_SECONDS)
+def official_hot_lap_label(
+    video_path,
+    crop,
+    end_seconds,
+    video_ms,
+    tesseract_path,
+    allow_held=True,
+    match_ms=None,
+    lookback_seconds=OVERLAY_TIME_LOOKBACK_SECONDS,
+):
+    match_target = video_ms if match_ms is None else match_ms
+    window_start = max(0.0, end_seconds - lookback_seconds)
     window_end = end_seconds + OVERLAY_TIME_LOOKAHEAD_SECONDS
     raw_frames, _times = read_span_crop(video_path, crop, window_start, window_end)
-    texts = overlay_time_texts(raw_frames, crop, tesseract_path)
-    return choose_official_hot_lap_time(texts, video_ms, allow_held)
+    ocr_limit = (
+        OVERLAY_TIME_PAUSE_OCR_LIMIT
+        if lookback_seconds > OVERLAY_TIME_LOOKBACK_SECONDS
+        else OVERLAY_TIME_OCR_LIMIT
+    )
+    texts = overlay_time_texts(raw_frames, crop, tesseract_path, ocr_limit)
+    return choose_official_hot_lap_time(texts, match_target, allow_held)
 
 
-def with_overlay_hot_lap_times(video_path, entries, spans, crop, progress=None, unheld_starts=()):
+def with_overlay_hot_lap_times(
+    video_path,
+    entries,
+    spans,
+    crop,
+    progress=None,
+    unheld_starts=(),
+    match_ms_by_start=None,
+    lookback_by_start=None,
+):
     """Replace each span's label with the overlay lap time read at its end.
 
     Spans whose start is in `unheld_starts` only take an overlay read that
@@ -1445,11 +1527,20 @@ def with_overlay_hot_lap_times(video_path, entries, spans, crop, progress=None, 
     tesseract_path = shutil.which("tesseract")
     if tesseract_path is None or not spans:
         return entries
+    match_ms_by_start = match_ms_by_start or {}
+    lookback_by_start = lookback_by_start or {}
     jobs = [
         lambda start=start, end=end, video_ms=video_ms: (
             start,
             official_hot_lap_label(
-                video_path, crop, end, video_ms, tesseract_path, start not in unheld_starts,
+                video_path,
+                crop,
+                end,
+                video_ms,
+                tesseract_path,
+                start not in unheld_starts,
+                match_ms=match_ms_by_start.get(start),
+                lookback_seconds=lookback_by_start.get(start, OVERLAY_TIME_LOOKBACK_SECONDS),
             ),
         )
         for start, end, video_ms in spans
@@ -2105,6 +2196,18 @@ def apply_official_race_times(video_path, rows, crop, progress=None):
         for start, _end, video_ms in timed
         if start == final_start and not final_lap_may_hold(video_ms, other_lap_ms)
     }
+    match_ms_by_start = {}
+    lookback_by_start = {}
+    if other_lap_ms:
+        typical_ms = statistics.median(other_lap_ms)
+        for start, _end, video_ms in timed:
+            if abs(video_ms - typical_ms) <= RACE_PAUSE_EXCESS_MS:
+                continue
+            # Warning/resume freezes the top-right clock and splits one pause across
+            # two lap gaps (one long, one short). Match both against race pace and
+            # look back far enough to read the held overlay.
+            match_ms_by_start[start] = typical_ms
+            lookback_by_start[start] = OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS
     labelled = with_overlay_hot_lap_times(
         video_path,
         [(row.lap_time, row.start) for row in rows if row.end is not None and row.lap_time],
@@ -2112,6 +2215,8 @@ def apply_official_race_times(video_path, rows, crop, progress=None):
         crop,
         progress,
         unheld_starts,
+        match_ms_by_start,
+        lookback_by_start,
     )
     official = {start: label for label, start in labelled}
     return [row._replace(lap_time=official.get(row.start, row.lap_time)) for row in rows]
