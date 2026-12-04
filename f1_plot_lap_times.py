@@ -20,6 +20,7 @@ MILLISECONDS_PER_SECOND = 1000.0
 TENTHS_PER_SECOND = 10
 TENTHS_PER_MINUTE = 600
 PIT_IN_THRESHOLD_SECONDS = 10.0
+PIT_OUT_MIN_JUMP_SECONDS = 8.0
 PIT_IN_MIN_LAPS = 3
 RACE_LAP_NAME_PATTERN = re.compile(r"^lap\s+(\d+)$")
 
@@ -89,7 +90,12 @@ def flag_pit_laps(
     timed_laps: Sequence[tuple[int, float]],
     threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> tuple[TimedLap, ...]:
-    """Mark slow peaks as pit-out and the lap before each peak as pit-in."""
+    """Mark sharp slow peaks as pit-out and the lap before each peak as pit-in.
+
+    A gradual end-of-race slowdown can cross the slow threshold without a pit.
+    Only the first slow lap of a run counts as a pit-out when it jumps hard from
+    the previous lap.
+    """
     if threshold_seconds <= 0:
         raise ValueError(f"pit_threshold_seconds must be positive, got {threshold_seconds}")
     if len(timed_laps) < PIT_IN_MIN_LAPS:
@@ -100,10 +106,18 @@ def flag_pit_laps(
     was_slow = False
     for index, (_lap_number, time_seconds) in enumerate(timed_laps):
         is_slow = time_seconds >= cutoff
-        if is_slow:
+        if is_slow and not was_slow:
+            previous_time = timed_laps[index - 1][1] if index > 0 else 0.0
+            if time_seconds - previous_time >= PIT_OUT_MIN_JUMP_SECONDS:
+                roles[index] = "out"
+                if index > 0 and roles[index - 1] is None:
+                    roles[index - 1] = "in"
+                was_slow = True
+            else:
+                was_slow = False
+            continue
+        if is_slow and was_slow:
             roles[index] = "out"
-            if not was_slow and index > 0 and roles[index - 1] is None:
-                roles[index - 1] = "in"
         was_slow = is_slow
     return tuple(
         TimedLap(lap_number=lap_number, time_seconds=time_seconds, pit_role=role)
@@ -161,8 +175,17 @@ def require_paths_exist(video_paths: Sequence[str | Path], output_path: str | Pa
 
 
 def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
-    """Return race and pit y-limits when elevated pit times sit clearly above race pace."""
-    race_times = [lap.time_seconds for series in series_list for lap in series.laps if lap.pit_role is None]
+    """Return race and pit y-limits when elevated pit times sit clearly above race pace.
+
+    Pit-in laps usually stay near race pace, so they count toward the lower band.
+    Only elevated pit-out spikes open the upper band.
+    """
+    race_times = [
+        lap.time_seconds
+        for series in series_list
+        for lap in series.laps
+        if lap.pit_role != "out"
+    ]
     if not race_times:
         return None
     race_low = min(race_times)
@@ -171,7 +194,7 @@ def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
         lap.time_seconds
         for series in series_list
         for lap in series.laps
-        if lap.is_pit_stop and lap.time_seconds >= race_high + Y_BREAK_MIN_GAP_SECONDS
+        if lap.pit_role == "out" and lap.time_seconds >= race_high + Y_BREAK_MIN_GAP_SECONDS
     ]
     if not elevated_pit_times:
         return None

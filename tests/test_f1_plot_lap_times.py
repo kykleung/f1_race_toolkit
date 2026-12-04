@@ -77,6 +77,12 @@ def test_flag_pit_laps_marks_peak_as_out_and_previous_lap_as_in():
     assert [lap.pit_role for lap in flagged] == [None, "in", "out", "out", None, None]
 
 
+def test_flag_pit_laps_ignores_gradual_end_of_race_slowdown():
+    laps = [(1, 94.0), (2, 94.0), (3, 94.0), (4, 98.0), (5, 100.0), (6, 102.0), (7, 106.0)]
+    flagged = plotter.flag_pit_laps(laps)
+    assert all(lap.pit_role is None for lap in flagged)
+
+
 def test_flag_pit_laps_does_not_flag_when_fewer_than_minimum_laps():
     short = [(1, 78.0), (2, 110.0)]
     flagged = plotter.flag_pit_laps(short)
