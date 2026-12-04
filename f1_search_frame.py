@@ -1094,13 +1094,25 @@ def _most_common_latest_milliseconds(candidates):
     return candidates[-1]
 
 
+def closer_overlay_tens_repair(chosen_ms, target_ms):
+    """Prefer a 4/5→3 digit repair when it sits near the expected lap time."""
+    best_ms = chosen_ms
+    best_distance = abs(chosen_ms - target_ms)
+    for repair_ms in overlay_tens_digit_repairs(chosen_ms):
+        distance = abs(repair_ms - target_ms)
+        if distance < best_distance and distance <= OVERLAY_TIME_HOLD_MAX_MS:
+            best_ms = repair_ms
+            best_distance = distance
+    return best_ms
+
+
 def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
     """Pick an overlay lap time, preferring a held clock when the video gap includes a pause.
 
     A warning/resume can freeze the top-right clock while wall time keeps growing.
     OCR then often shows both the real held time (1:34.x) and a 4/5 misread that
     matches the inflated gap (1:44.x). Prefer the shorter reading when it appears
-    in the same OCR window.
+    in the same OCR window, or when a tens-digit repair is closer to race pace.
     """
     matched = []
     held = []
@@ -1133,11 +1145,13 @@ def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
             ]
             if repair_hits:
                 return format_clock_milliseconds(_most_common_latest_milliseconds(repair_hits))
-        return format_clock_milliseconds(best_matched)
+        return format_clock_milliseconds(closer_overlay_tens_repair(best_matched, video_ms))
     if held and allow_held:
-        return format_clock_milliseconds(_most_common_latest_milliseconds(held))
+        best_held = _most_common_latest_milliseconds(held)
+        return format_clock_milliseconds(closer_overlay_tens_repair(best_held, video_ms))
     if len(opening) >= 2:
-        return format_clock_milliseconds(_most_common_latest_milliseconds(opening))
+        best_opening = _most_common_latest_milliseconds(opening)
+        return format_clock_milliseconds(closer_overlay_tens_repair(best_opening, video_ms))
     return None
 
 

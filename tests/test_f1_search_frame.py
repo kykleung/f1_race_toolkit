@@ -770,6 +770,11 @@ def test_choose_official_prefers_held_repair_when_video_gap_includes_a_pause():
     assert search.choose_official_hot_lap_time(texts, 104_763, allow_held=False) == "1:44.763"
 
 
+def test_choose_official_repairs_frozen_overlay_four_to_three_near_race_pace():
+    texts = ["1:44.640", "1:44.640", "1:54.640", "11.550", "11.594"]
+    assert search.choose_official_hot_lap_time(texts, 94_895) == "1:34.640"
+
+
 def test_choose_overlay_ocr_frames_samples_earlier_holds_for_wide_windows():
     frames = list(range(40))
     assert search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_OCR_LIMIT) == frames[-6:]
