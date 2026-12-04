@@ -800,6 +800,30 @@ def test_choose_overlay_ocr_frames_samples_earlier_holds_for_wide_windows():
     assert chosen[1] < frames[-search.OVERLAY_TIME_OCR_LIMIT]
 
 
+def test_mentions_pit_lane_accepts_ocr_noise_around_the_label():
+    assert search.mentions_pit_lane("PIT LANE")
+    assert search.mentions_pit_lane("IT PIT LANE IT PIT STOP")
+    assert search.mentions_pit_lane("pit-lane")
+    assert not search.mentions_pit_lane("CURRENT SPEED")
+    assert not search.mentions_pit_lane("PIT STOP")
+
+
+def test_pit_lane_sample_times_covers_the_span_endpoints():
+    assert search.pit_lane_sample_times(10.0, 10.0, 2.0) == (10.0,)
+    assert search.pit_lane_sample_times(10.0, 15.0, 2.0) == (10.0, 12.0, 14.0, 15.0)
+    with pytest.raises(ValueError, match="positive"):
+        search.pit_lane_sample_times(10.0, 15.0, 0.0)
+
+
+def test_pit_lane_crop_for_frame_scales_from_reference_geometry():
+    assert search.pit_lane_crop_for_frame(1920, 1080) == (
+        search.PIT_LANE_CROP_WIDTH,
+        search.PIT_LANE_CROP_HEIGHT,
+        search.PIT_LANE_CROP_X,
+        search.PIT_LANE_CROP_Y,
+    )
+
+
 def test_cool_down_time_is_the_first_frame_the_lap_clock_stays_gone():
     frames = [(0.0, "long")]
     frames.extend((0.1 + index / 50, "absent") for index in range(search.LAP_DIGIT_HOLD_FRAMES - 1))

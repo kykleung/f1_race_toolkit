@@ -84,6 +84,15 @@ OVERLAY_TIME_INK_MIN = 150
 OVERLAY_TIME_PATTERN = re.compile(r"^(\d):(\d{2})\.(\d{3})\d?$")
 OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS = 15.0
 OVERLAY_TIME_PAUSE_OCR_LIMIT = 24
+PIT_LANE_CROP_X = 820
+PIT_LANE_CROP_Y = 70
+PIT_LANE_CROP_WIDTH = 280
+PIT_LANE_CROP_HEIGHT = 130
+PIT_LANE_THRESHOLD = 120
+PIT_LANE_SCALE = 3
+PIT_LANE_SAMPLE_STEP_SECONDS = 2.0
+PIT_LANE_LABEL = "PITLANE"
+PIT_LANE_OCR_WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789. "
 RACE_PAUSE_EXCESS_MS = 8_000
 RACE_PAUSE_PAIR_TOLERANCE_MS = 5_000
 RACE_PAUSE_MAX_FASTER_MS = 3_000
@@ -870,6 +879,19 @@ def overlay_time_crop_for_frame(frame_width, frame_height):
     return width, height, x, y
 
 
+def pit_lane_crop_for_frame(frame_width, frame_height):
+    x = scale_reference_px(PIT_LANE_CROP_X, frame_width, REFERENCE_FRAME_WIDTH)
+    y = scale_reference_px(PIT_LANE_CROP_Y, frame_height, REFERENCE_FRAME_HEIGHT)
+    width = even_length(scale_reference_px(PIT_LANE_CROP_WIDTH, frame_width, REFERENCE_FRAME_WIDTH))
+    height = even_length(scale_reference_px(PIT_LANE_CROP_HEIGHT, frame_height, REFERENCE_FRAME_HEIGHT))
+    return width, height, x, y
+
+
+def mentions_pit_lane(text):
+    letters = re.sub(r"[^A-Za-z]", "", text).upper()
+    return PIT_LANE_LABEL in letters
+
+
 def garage_exit_brackets(samples):
     """Return (previous_time, appearance_time) for each out-lap garage exit.
 
@@ -1467,6 +1489,89 @@ def ocr_overlay_time(bgr, tesseract_path):
     )
     words = result.stdout.decode("utf-8", errors="replace").split()
     return words[0] if words else ""
+
+
+def ocr_pit_lane_label(bgr, tesseract_path):
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    _, white_on_black = cv2.threshold(gray, PIT_LANE_THRESHOLD, 255, cv2.THRESH_BINARY)
+    scaled = cv2.resize(
+        white_on_black, None,
+        fx=PIT_LANE_SCALE, fy=PIT_LANE_SCALE, interpolation=cv2.INTER_CUBIC,
+    )
+    padded = cv2.copyMakeBorder(scaled, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=0)
+    ok, encoded = cv2.imencode(".png", padded)
+    if not ok:
+        return ""
+    result = subprocess.run(
+        [
+            tesseract_path, "stdin", "stdout", "--psm", "7", "--oem", "1",
+            "-c", f"tessedit_char_whitelist={PIT_LANE_OCR_WHITELIST}",
+        ],
+        input=encoded.tobytes(), capture_output=True, check=False,
+    )
+    return " ".join(result.stdout.decode("utf-8", errors="replace").split())
+
+
+def frame_shows_pit_lane(bgr, tesseract_path):
+    return mentions_pit_lane(ocr_pit_lane_label(bgr, tesseract_path))
+
+
+def read_crop_at_time(video_path, crop, time_seconds):
+    crop_width, crop_height, crop_x, crop_y = crop
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-an",
+        "-ss", f"{max(0.0, float(time_seconds)):.3f}",
+        "-i", video_path,
+        "-vf", f"crop={crop_width}:{crop_height}:{crop_x}:{crop_y}",
+        "-frames:v", "1",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "pipe:1",
+    ]
+    raw = subprocess.run(command, capture_output=True, check=True).stdout
+    expected = crop_width * crop_height * 3
+    if len(raw) != expected:
+        raise ValueError(f"expected {expected} crop bytes from {video_path}, got {len(raw)}")
+    return np.frombuffer(raw, dtype=np.uint8).reshape((crop_height, crop_width, 3))
+
+
+def pit_lane_sample_times(start_seconds, end_seconds, step_seconds=PIT_LANE_SAMPLE_STEP_SECONDS):
+    if step_seconds <= 0:
+        raise ValueError(f"step_seconds must be positive, got {step_seconds}")
+    if end_seconds < start_seconds:
+        return ()
+    times = []
+    sample = float(start_seconds)
+    while sample <= end_seconds:
+        times.append(sample)
+        sample += step_seconds
+    if not times or times[-1] < end_seconds:
+        times.append(float(end_seconds))
+    return tuple(times)
+
+
+def pit_lane_visible_in_span(
+    video_path,
+    start_seconds,
+    end_seconds,
+    tesseract_path=None,
+    step_seconds=PIT_LANE_SAMPLE_STEP_SECONDS,
+):
+    """True when the upper-middle PIT LANE stop box is readable in the span.
+
+    Missing tesseract skips verification and returns True so time-based pit
+    candidates stay available.
+    """
+    if end_seconds < start_seconds:
+        return False
+    resolved = tesseract_path or shutil.which("tesseract")
+    if resolved is None:
+        return True
+    frame_width, frame_height, _duration = probe_video_geometry(video_path)
+    crop = pit_lane_crop_for_frame(frame_width, frame_height)
+    for sample_time in pit_lane_sample_times(start_seconds, end_seconds, step_seconds):
+        if frame_shows_pit_lane(read_crop_at_time(video_path, crop, sample_time), resolved):
+            return True
+    return False
 
 
 def choose_overlay_ocr_frames(bright_frames, limit):

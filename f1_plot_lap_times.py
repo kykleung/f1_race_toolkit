@@ -1,5 +1,5 @@
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -125,10 +125,65 @@ def flag_pit_laps(
     )
 
 
+def race_lap_windows(rows: Sequence[search.RaceLapRow]) -> dict[int, tuple[float, float]]:
+    windows: dict[int, tuple[float, float]] = {}
+    for row in rows:
+        lap_number = parse_race_lap_number(row.name)
+        if lap_number is None or row.end is None:
+            continue
+        windows[lap_number] = (row.start, row.end)
+    return windows
+
+
+def pit_stop_window(
+    laps: Sequence[TimedLap],
+    out_start: int,
+    out_end: int,
+    lap_windows: Mapping[int, tuple[float, float]],
+) -> tuple[float, float] | None:
+    """Video span covering the pit-out lap(s), where the PIT LANE stop box appears."""
+    first_window = lap_windows.get(laps[out_start].lap_number)
+    last_window = lap_windows.get(laps[out_end].lap_number)
+    if first_window is None or last_window is None:
+        return None
+    return first_window[0], last_window[1]
+
+
+def confirm_pit_roles(
+    flagged: Sequence[TimedLap],
+    lap_windows: Mapping[int, tuple[float, float]],
+    pit_lane_visible: Callable[[float, float], bool],
+) -> tuple[TimedLap, ...]:
+    """Keep time-heuristic pit roles only when the PIT LANE HUD appears in that stop."""
+    roles: list[PitRole | None] = [lap.pit_role for lap in flagged]
+    index = 0
+    while index < len(roles):
+        if roles[index] != "out":
+            index += 1
+            continue
+        out_start = index
+        out_end = index
+        while out_end + 1 < len(roles) and roles[out_end + 1] == "out":
+            out_end += 1
+        window = pit_stop_window(flagged, out_start, out_end, lap_windows)
+        if window is None or not pit_lane_visible(window[0], window[1]):
+            if out_start > 0 and roles[out_start - 1] == "in":
+                roles[out_start - 1] = None
+            for clear_index in range(out_start, out_end + 1):
+                roles[clear_index] = None
+        index = out_end + 1
+    return tuple(
+        TimedLap(lap_number=lap.lap_number, time_seconds=lap.time_seconds, pit_role=role)
+        for lap, role in zip(flagged, roles, strict=True)
+    )
+
+
 def series_from_race_rows(
     label: str,
     rows: Sequence[search.RaceLapRow],
     pit_threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
+    video_path: str | Path | None = None,
+    pit_lane_visible: Callable[[float, float], bool] | None = None,
 ) -> DriverSeries:
     raw_laps = []
     for row in rows:
@@ -140,7 +195,16 @@ def series_from_race_rows(
         raw_laps.append((lap_number, time_seconds))
     if not raw_laps:
         raise ValueError(f"No timed race laps found for {label}")
-    return DriverSeries(label=label, laps=flag_pit_laps(raw_laps, pit_threshold_seconds))
+    flagged = flag_pit_laps(raw_laps, pit_threshold_seconds)
+    if not any(lap.pit_role is not None for lap in flagged):
+        return DriverSeries(label=label, laps=flagged)
+    checker = pit_lane_visible
+    if checker is None and video_path is not None:
+        path = str(video_path)
+        checker = lambda start, end, video=path: search.pit_lane_visible_in_span(video, start, end)
+    if checker is not None:
+        flagged = confirm_pit_roles(flagged, race_lap_windows(rows), checker)
+    return DriverSeries(label=label, laps=flagged)
 
 
 def format_axis_lap_time(seconds: float, _position: object = None) -> str:
@@ -433,6 +497,7 @@ def run(
     output_path: str | Path | None = None,
     pit_threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
     index_race: Callable[[str], list[search.RaceLapRow]] = search.index_race_laps,
+    pit_lane_visible: Callable[[float, float], bool] | None = None,
 ) -> Path:
     if not video_paths:
         raise ValueError("At least one video path is required.")
@@ -444,7 +509,13 @@ def run(
     for video_path in video_paths:
         try:
             rows = index_race(str(video_path))
-            series = series_from_race_rows(series_label(video_path), rows, pit_threshold_seconds)
+            series = series_from_race_rows(
+                series_label(video_path),
+                rows,
+                pit_threshold_seconds,
+                video_path=None if pit_lane_visible is not None else video_path,
+                pit_lane_visible=pit_lane_visible,
+            )
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
             raise ValueError(search.failure_message(error, str(video_path))) from error
         series_list.append(series)

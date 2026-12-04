@@ -94,6 +94,49 @@ def test_flag_pit_laps_rejects_non_positive_threshold():
         plotter.flag_pit_laps([(1, 80.0), (2, 80.0), (3, 80.0)], threshold_seconds=0.0)
 
 
+def test_confirm_pit_roles_keeps_stops_when_pit_lane_hud_is_visible():
+    flagged = plotter.flag_pit_laps([(1, 80.0), (2, 80.0), (3, 95.0), (4, 80.0)])
+    windows = {1: (10.0, 90.0), 2: (90.0, 170.0), 3: (170.0, 265.0), 4: (265.0, 345.0)}
+    seen = []
+
+    def visible(start, end):
+        seen.append((start, end))
+        return True
+
+    confirmed = plotter.confirm_pit_roles(flagged, windows, visible)
+    assert [lap.pit_role for lap in confirmed] == [None, "in", "out", None]
+    assert seen == [(170.0, 265.0)]
+
+
+def test_confirm_pit_roles_clears_stops_without_pit_lane_hud():
+    flagged = plotter.flag_pit_laps([(1, 80.0), (2, 80.0), (3, 95.0), (4, 93.0), (5, 80.0)])
+    windows = {
+        1: (10.0, 90.0),
+        2: (90.0, 170.0),
+        3: (170.0, 265.0),
+        4: (265.0, 358.0),
+        5: (358.0, 438.0),
+    }
+    confirmed = plotter.confirm_pit_roles(flagged, windows, lambda _start, _end: False)
+    assert all(lap.pit_role is None for lap in confirmed)
+
+
+def test_series_from_race_rows_verifies_pit_roles_against_hud_callback():
+    rows = sample_race_rows()
+    kept = plotter.series_from_race_rows(
+        "jackey",
+        rows,
+        pit_lane_visible=lambda _start, _end: True,
+    )
+    cleared = plotter.series_from_race_rows(
+        "jackey",
+        rows,
+        pit_lane_visible=lambda _start, _end: False,
+    )
+    assert [lap.pit_role for lap in kept.laps] == [None, None, "in", "out", None]
+    assert all(lap.pit_role is None for lap in cleared.laps)
+
+
 def test_format_axis_lap_time_formats_minutes_and_rounds_cleanly():
     assert plotter.format_axis_lap_time(78.0) == "1:18.0"
     assert plotter.format_axis_lap_time(65.25) == "1:05.2"
@@ -238,6 +281,7 @@ def test_run_writes_valid_png_with_injected_indexer(tmp_path):
     output = plotter.run(
         [first_video, second_video],
         index_race=lambda path: rows_by_video[path],
+        pit_lane_visible=lambda _start, _end: True,
     )
     assert output == tmp_path / "jackey_lap_times.png"
     assert output.is_file()
@@ -252,6 +296,7 @@ def test_run_respects_explicit_output_path(tmp_path):
         [video],
         output_path=custom_output,
         index_race=lambda _path: sample_race_rows(),
+        pit_lane_visible=lambda _start, _end: True,
     )
     assert saved == custom_output
     assert custom_output.read_bytes().startswith(PNG_SIGNATURE)
