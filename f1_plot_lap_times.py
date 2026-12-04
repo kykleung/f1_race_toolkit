@@ -41,9 +41,9 @@ PIT_IN_MARKER = "D"
 PIT_OUT_MARKER = "s"
 PIT_IN_ANNOTATION = "PIT IN"
 PIT_OUT_ANNOTATION = "PIT OUT"
-PIT_ANNOTATION_OFFSET_PT = 7
-PIT_OUT_ANNOTATION_OFFSET_PT = -11
-PIT_OUT_DISPLAY_OFFSET_SECONDS = 1.5
+PIT_OUT_ANNOTATION_OFFSET_PT = 7
+PIT_IN_ANNOTATION_OFFSET_PT = -11
+PIT_IN_DISPLAY_OFFSET_SECONDS = 1.5
 PIT_ANNOTATION_FONT_SIZE = 8
 PIT_LEGEND_COLOUR = "black"
 PIT_IN_LEGEND_LABEL = "Pit-in lap"
@@ -87,36 +87,26 @@ def parse_race_lap_number(name: str) -> int | None:
     return int(match.group(1))
 
 
-def pit_role_for_slow_lap(is_slow: bool, was_slow: bool) -> PitRole | None:
-    """First slow lap of a run is the in-lap; later slow laps in that run are out-laps."""
-    if not is_slow:
-        return None
-    if was_slow:
-        return "out"
-    return "in"
-
-
 def flag_pit_laps(
     timed_laps: Sequence[tuple[int, float]],
     threshold_seconds: float = PIT_IN_THRESHOLD_SECONDS,
 ) -> tuple[TimedLap, ...]:
+    """Mark slow peaks as pit-out and the lap before each peak as pit-in."""
     if threshold_seconds <= 0:
         raise ValueError(f"pit_threshold_seconds must be positive, got {threshold_seconds}")
     if len(timed_laps) < PIT_IN_MIN_LAPS:
         cutoff = float("inf")
     else:
         cutoff = statistics.median(time_seconds for _lap_number, time_seconds in timed_laps) + threshold_seconds
-    roles: list[PitRole | None] = []
+    roles: list[PitRole | None] = [None] * len(timed_laps)
     was_slow = False
-    for _lap_number, time_seconds in timed_laps:
+    for index, (_lap_number, time_seconds) in enumerate(timed_laps):
         is_slow = time_seconds >= cutoff
-        roles.append(pit_role_for_slow_lap(is_slow, was_slow))
+        if is_slow:
+            roles[index] = "out"
+            if not was_slow and index > 0 and roles[index - 1] is None:
+                roles[index - 1] = "in"
         was_slow = is_slow
-    # The lap after a pit-in is the out-lap even when it has already cooled back under the
-    # slow threshold, so both stop laps stay labelled.
-    for index, role in enumerate(roles):
-        if role == "in" and index + 1 < len(roles) and roles[index + 1] is None:
-            roles[index + 1] = "out"
     return tuple(
         TimedLap(lap_number=lap_number, time_seconds=time_seconds, pit_role=role)
         for (lap_number, time_seconds), role in zip(timed_laps, roles, strict=True)
@@ -197,15 +187,18 @@ def y_axis_break(series_list: Sequence[DriverSeries]) -> YAxisBreak | None:
     )
 
 
-def _paired_pit_in_lap(series: DriverSeries, out_lap: TimedLap) -> TimedLap | None:
-    previous: TimedLap | None = None
+def _paired_pit_out_lap(series: DriverSeries, in_lap: TimedLap) -> TimedLap | None:
+    seen_in = False
     for lap in series.laps:
-        if lap.lap_number == out_lap.lap_number:
-            return previous if previous is not None and previous.pit_role == "in" else None
+        if lap.lap_number == in_lap.lap_number:
+            seen_in = True
+            continue
+        if not seen_in:
+            continue
+        if lap.pit_role == "out":
+            return lap
         if lap.pit_role == "in":
-            previous = lap
-        elif lap.pit_role != "out":
-            previous = None
+            return None
     return None
 
 
@@ -214,15 +207,15 @@ def pit_marker_display_seconds(
     series: DriverSeries,
     axis_break: YAxisBreak | None,
 ) -> float:
-    """Y for pit markers. Race-pace out-laps sit just under the paired in-lap on a broken axis."""
+    """Y for pit markers. Race-pace in-laps sit just under the paired out-lap on a broken axis."""
     if axis_break is None:
         return lap.time_seconds
     if axis_break.pit_low <= lap.time_seconds <= axis_break.pit_high:
         return lap.time_seconds
-    if lap.pit_role == "out":
-        paired_in = _paired_pit_in_lap(series, lap)
-        if paired_in is not None:
-            return max(axis_break.pit_low, paired_in.time_seconds - PIT_OUT_DISPLAY_OFFSET_SECONDS)
+    if lap.pit_role == "in":
+        paired_out = _paired_pit_out_lap(series, lap)
+        if paired_out is not None:
+            return max(axis_break.pit_low, paired_out.time_seconds - PIT_IN_DISPLAY_OFFSET_SECONDS)
     return axis_break.pit_low
 
 
@@ -255,8 +248,10 @@ def _plot_pit_markers(
             zorder=PIT_MARKER_ZORDER,
         )
         if annotate:
-            offset_pt = PIT_ANNOTATION_OFFSET_PT if role == "in" else PIT_OUT_ANNOTATION_OFFSET_PT
-            vertical_align = "bottom" if role == "in" else "top"
+            offset_pt = (
+                PIT_IN_ANNOTATION_OFFSET_PT if role == "in" else PIT_OUT_ANNOTATION_OFFSET_PT
+            )
+            vertical_align = "top" if role == "in" else "bottom"
             for lap, display_y in zip(pit_laps, display_times, strict=True):
                 ax.annotate(
                     annotation,

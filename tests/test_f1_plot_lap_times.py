@@ -36,7 +36,7 @@ def test_series_from_race_rows_drops_formation_cooldown_and_untimed_laps():
     assert series.label == "jackey"
     assert [lap.lap_number for lap in series.laps] == [1, 2, 3, 4, 5]
     assert [lap.time_seconds for lap in series.laps] == pytest.approx([82.5, 77.4, 77.1, 96.2, 76.8])
-    assert [lap.pit_role for lap in series.laps] == [None, None, None, "in", "out"]
+    assert [lap.pit_role for lap in series.laps] == [None, None, "in", "out", None]
 
 
 def test_series_from_race_rows_supports_sub_minute_lap_times():
@@ -63,18 +63,18 @@ def test_series_from_race_rows_raises_when_no_timed_laps_exist():
 def test_flag_pit_laps_uses_median_plus_threshold_and_ignores_standing_start():
     laps = [(1, 83.0), (2, 77.5), (3, 77.2), (4, 95.0), (5, 76.8)]
     flagged = plotter.flag_pit_laps(laps)
-    assert [lap.pit_role for lap in flagged] == [None, None, None, "in", "out"]
+    assert [lap.pit_role for lap in flagged] == [None, None, "in", "out", None]
 
 
 def test_flag_pit_laps_counts_a_lap_exactly_at_the_threshold():
     boundary_laps = [(1, 80.0), (2, 80.0), (3, 80.0 + plotter.PIT_IN_THRESHOLD_SECONDS)]
-    assert [lap.pit_role for lap in plotter.flag_pit_laps(boundary_laps)] == [None, None, "in"]
+    assert [lap.pit_role for lap in plotter.flag_pit_laps(boundary_laps)] == [None, "in", "out"]
 
 
-def test_flag_pit_laps_marks_slow_out_lap_after_the_in_lap():
+def test_flag_pit_laps_marks_peak_as_out_and_previous_lap_as_in():
     laps = [(1, 80.0), (2, 80.0), (3, 95.0), (4, 93.0), (5, 80.0), (6, 80.0)]
     flagged = plotter.flag_pit_laps(laps)
-    assert [lap.pit_role for lap in flagged] == [None, None, "in", "out", None, None]
+    assert [lap.pit_role for lap in flagged] == [None, "in", "out", "out", None, None]
 
 
 def test_flag_pit_laps_does_not_flag_when_fewer_than_minimum_laps():
@@ -150,11 +150,15 @@ def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     assert plotter.PIT_IN_LEGEND_LABEL in legend_labels
     assert plotter.PIT_OUT_LEGEND_LABEL in legend_labels
     pit_annotations = [text.get_text() for text in ax_top.texts]
-    assert pit_annotations == [plotter.PIT_IN_ANNOTATION, plotter.PIT_OUT_ANNOTATION]
+    assert pit_annotations == [
+        plotter.PIT_IN_ANNOTATION,
+        plotter.PIT_OUT_ANNOTATION,
+        plotter.PIT_OUT_ANNOTATION,
+    ]
     assert list(ax_bottom.texts) == []
 
 
-def test_build_lap_time_figure_puts_race_pace_out_markers_on_top_panel():
+def test_build_lap_time_figure_puts_race_pace_in_markers_on_top_panel():
     rows = [
         search.RaceLapRow("lap  1", "1:20.000", 10.0, 90.0),
         search.RaceLapRow("lap  2", "1:17.000", 90.0, 167.0),
@@ -163,13 +167,13 @@ def test_build_lap_time_figure_puts_race_pace_out_markers_on_top_panel():
         search.RaceLapRow("lap  5", "1:16.800", 339.2, 416.0),
     ]
     series = plotter.series_from_race_rows("jackey", rows)
-    assert [lap.pit_role for lap in series.laps] == [None, None, None, "in", "out"]
+    assert [lap.pit_role for lap in series.laps] == [None, None, "in", "out", None]
     axis_break = plotter.y_axis_break([series])
     assert axis_break is not None
-    out_lap = series.laps[4]
-    assert out_lap.time_seconds < axis_break.pit_low
-    assert plotter.pit_marker_display_seconds(out_lap, series, axis_break) == pytest.approx(
-        series.laps[3].time_seconds - plotter.PIT_OUT_DISPLAY_OFFSET_SECONDS
+    in_lap = series.laps[2]
+    assert in_lap.time_seconds < axis_break.pit_low
+    assert plotter.pit_marker_display_seconds(in_lap, series, axis_break) == pytest.approx(
+        series.laps[3].time_seconds - plotter.PIT_IN_DISPLAY_OFFSET_SECONDS
     )
 
     figure = plotter.build_lap_time_figure([series])
