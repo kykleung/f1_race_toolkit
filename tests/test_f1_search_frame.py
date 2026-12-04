@@ -775,6 +775,21 @@ def test_choose_official_repairs_frozen_overlay_four_to_three_near_race_pace():
     assert search.choose_official_hot_lap_time(texts, 94_895) == "1:34.640"
 
 
+def test_pause_split_laps_are_long_then_short_pairs_not_single_pit_stops():
+    typical_ms = 94_500
+    timed = [
+        (100.0, 194.5, 94_500),
+        (194.5, 300.7, 106_200),
+        (300.7, 383.9, 83_200),
+        (383.9, 496.6, 112_700),
+        (496.6, 590.1, 93_500),
+    ]
+    assert search.pause_split_lap_starts(timed, typical_ms) == {194.5, 300.7}
+    assert search.accept_pause_overlay_time("1:34.640", typical_ms)
+    assert not search.accept_pause_overlay_time("1:30.858", typical_ms)
+    assert not search.accept_pause_overlay_time("1:52.694", typical_ms)
+
+
 def test_choose_overlay_ocr_frames_samples_earlier_holds_for_wide_windows():
     frames = list(range(40))
     assert search.choose_overlay_ocr_frames(frames, search.OVERLAY_TIME_OCR_LIMIT) == frames[-6:]

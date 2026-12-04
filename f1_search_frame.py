@@ -85,6 +85,8 @@ OVERLAY_TIME_PATTERN = re.compile(r"^(\d):(\d{2})\.(\d{3})\d?$")
 OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS = 15.0
 OVERLAY_TIME_PAUSE_OCR_LIMIT = 24
 RACE_PAUSE_EXCESS_MS = 8_000
+RACE_PAUSE_PAIR_TOLERANCE_MS = 5_000
+RACE_PAUSE_MAX_FASTER_MS = 3_000
 OVERLAY_TENS_REPAIR_DIGITS = ("4", "5")
 OVERLAY_TENS_REPAIR_TARGET = "3"
 
@@ -2192,6 +2194,40 @@ def final_lap_may_hold(final_ms, other_lap_ms):
     return final_ms - statistics.median(other_lap_ms) > RACE_FINISH_HOLD_MIN_EXCESS_MS
 
 
+def pause_split_lap_starts(timed_laps, typical_ms):
+    """Return starts of a long+short pair whose gaps sum to about two race laps.
+
+    A warning/resume freezes the overlay and shifts the lap-counter boundary, so
+    one racing lap looks long and the next looks short. Real pit stops are only
+    long on one side, so their pair sum stays well above two race laps.
+    """
+    pause_starts = set()
+    for index in range(len(timed_laps) - 1):
+        start_a, _end_a, ms_a = timed_laps[index]
+        start_b, _end_b, ms_b = timed_laps[index + 1]
+        if ms_a < typical_ms + RACE_PAUSE_EXCESS_MS:
+            continue
+        if ms_b > typical_ms - RACE_PAUSE_EXCESS_MS:
+            continue
+        if abs((ms_a + ms_b) - (2 * typical_ms)) > RACE_PAUSE_PAIR_TOLERANCE_MS:
+            continue
+        pause_starts.add(start_a)
+        pause_starts.add(start_b)
+    return pause_starts
+
+
+def accept_pause_overlay_time(label, typical_ms):
+    """Keep a pause-window overlay read only when it still looks like race pace."""
+    if label is None:
+        return False
+    official_ms = lap_time_milliseconds(label)
+    if official_ms - typical_ms > RACE_PAUSE_EXCESS_MS:
+        return False
+    if typical_ms - official_ms > RACE_PAUSE_MAX_FASTER_MS:
+        return False
+    return True
+
+
 def apply_official_race_times(video_path, rows, crop, progress=None):
     final_start = None
     for row, following in zip(rows, rows[1:]):
@@ -2212,14 +2248,11 @@ def apply_official_race_times(video_path, rows, crop, progress=None):
     }
     match_ms_by_start = {}
     lookback_by_start = {}
-    if other_lap_ms:
-        typical_ms = statistics.median(other_lap_ms)
-        for start, _end, video_ms in timed:
-            if abs(video_ms - typical_ms) <= RACE_PAUSE_EXCESS_MS:
-                continue
-            # Warning/resume freezes the top-right clock and splits one pause across
-            # two lap gaps (one long, one short). Match both against race pace and
-            # look back far enough to read the held overlay.
+    pause_starts = set()
+    typical_ms = statistics.median(other_lap_ms) if other_lap_ms else None
+    if typical_ms is not None:
+        pause_starts = pause_split_lap_starts(timed, typical_ms)
+        for start in pause_starts:
             match_ms_by_start[start] = typical_ms
             lookback_by_start[start] = OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS
     labelled = with_overlay_hot_lap_times(
@@ -2232,7 +2265,14 @@ def apply_official_race_times(video_path, rows, crop, progress=None):
         match_ms_by_start,
         lookback_by_start,
     )
-    official = {start: label for label, start in labelled}
+    official = {start: label for label, start in labelled if label is not None}
+    if typical_ms is not None:
+        typical_label = format_clock_milliseconds(int(round(typical_ms)))
+        for start in pause_starts:
+            label = official.get(start)
+            if accept_pause_overlay_time(label, typical_ms):
+                continue
+            official[start] = typical_label
     return [row._replace(lap_time=official.get(row.start, row.lap_time)) for row in rows]
 
 
