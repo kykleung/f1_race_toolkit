@@ -371,6 +371,39 @@ def test_hot_lap_time_format():
     assert search.format_hot_lap_time(60) == "1:00.000"
 
 
+def test_stable_frame_spans_keep_a_held_clock_and_drop_a_short_blip():
+    ticking_then_pause = [100, 0, 0, 0, 0]
+    assert search.stable_frame_spans(ticking_then_pause, sad_max=40, hold_frames=5) == [(1, 5)]
+    blip_then_pause = [100, 0, 0, 100, 0, 0, 0, 0, 0]
+    assert search.stable_frame_spans(blip_then_pause, sad_max=40, hold_frames=5) == [(4, 9)]
+    assert search.stable_frame_spans([100, 100, 100], sad_max=40, hold_frames=5) == []
+
+
+def test_one_frame_clock_tick_follows_the_frame_step():
+    low_ms, high_ms = search.clock_tick_bounds(16.7)
+    assert search.is_one_frame_clock_tick(86_650, 86_666, low_ms, high_ms)
+    assert not search.is_one_frame_clock_tick(86_716, 86_743, low_ms, high_ms)
+    assert not search.is_one_frame_clock_tick(None, 86_666, low_ms, high_ms)
+
+
+def test_paused_clock_reads_matching_glyphs_and_rejects_a_distant_one():
+    def column(index):
+        patch = np.zeros((14, 10), dtype=bool)
+        patch[:, index] = True
+        return patch
+
+    digits = ["1", "2", "6", "4", "8", "9"]
+    templates = {
+        digit: search.normalize_clock_glyph(column(index))
+        for index, digit in enumerate(digits)
+    }
+    assert search.read_clock_from_glyphs([column(index) for index in range(6)], templates) == "1:26.489"
+    distant = np.ones((14, 10), dtype=bool)
+    patches = [column(index) for index in range(5)] + [distant]
+    assert search.read_clock_from_glyphs(patches, templates) is None
+    assert search.overlay_clock_from_digits(["1", "6", "0", "0", "0", "0"]) is None
+
+
 def test_overlay_clock_replaces_a_near_video_gap_and_repairs_a_three():
     video_ms = 75_843
     assert search.parse_overlay_clock("1:15.840") == 75_840
@@ -477,6 +510,88 @@ def test_later_stint_can_open_on_lap_two():
 def test_an_unfinished_hot_lap_is_omitted():
     entries = search.classify_finished_laps([3075.472], [2980.0], [])
     assert entries == [("out lap", 2980.0)]
+
+
+def test_overlay_gone_after_the_minute_closes_the_hot_lap():
+    timer = [
+        (104.605, "long"),
+        (137.637, "long"),
+        (192.692, "other"),
+        (198.198, "absent"),
+    ]
+    digits = [
+        (104.605, 2),
+        (137.637, None),
+        (192.692, None),
+        (198.198, None),
+    ]
+    assert search.overlay_gone_finish_brackets(timer, digits) == [(137.637, 192.692)]
+    assert search.hot_lap_spans([104.605], [0.0], [], [192.200]) == [
+        (104.605, 192.200, None),
+    ]
+    assert search.classify_finished_laps([104.605], [0.0], [], [192.200]) == [
+        ("out lap", 0.0),
+        (None, 104.605),
+    ]
+    filled = search.apply_overlay_labels(
+        [("out lap", 0.0), (None, 104.605)],
+        {104.605: "1:26.489"},
+    )
+    assert filled == [("out lap", 0.0), ("1:26.489", 104.605)]
+    assert search.apply_overlay_labels([("out lap", 0.0), (None, 104.605)], {}) == [
+        ("out lap", 0.0),
+    ]
+
+
+def test_clock_restart_without_a_digit_is_not_an_overlay_finish():
+    timer = [
+        (765.264, "long"),
+        (770.770, "short"),
+        (825.825, "long"),
+        (875.375, "short"),
+        (884.300, "absent"),
+    ]
+    digits = [(time_seconds, None) for time_seconds, _state in timer]
+    assert search.overlay_gone_finish_brackets(timer, digits) == []
+
+
+def test_each_session_can_end_when_the_overlays_leave():
+    timer = [
+        (2092.090, "long"),
+        (2125.123, "other"),
+        (2229.727, "dashes"),
+        (2334.332, "short"),
+        (2934.432, "long"),
+        (2965.646, "absent"),
+    ]
+    digits = [
+        (2092.090, None),
+        (2125.123, None),
+        (2229.727, 0),
+        (2334.332, 1),
+        (2934.432, None),
+        (2965.646, None),
+    ]
+    assert search.overlay_gone_finish_brackets(timer, digits) == [
+        (2092.090, 2125.123),
+        (2934.432, 2965.646),
+    ]
+
+
+def test_a_short_overlay_gap_does_not_end_the_hot_lap():
+    timer = [(100.0, "long"), (105.0, "other"), (108.0, "long"), (140.0, "long")]
+    digits = [(time_seconds, None) for time_seconds, _state in timer]
+    assert search.overlay_gone_finish_brackets(timer, digits) == []
+
+
+def test_hud_leaving_with_the_digit_still_up_is_not_the_finish():
+    timer = [(1833.332, "short"), (1840.355, "absent")]
+    digits = [(1833.332, 3), (1840.355, None)]
+    assert search.overlay_gone_finish_brackets(timer, digits) == []
+
+
+def test_an_overlay_finish_does_not_cross_a_garage_exit():
+    assert search.classify_finished_laps([100.0], [150.0], [], [200.0]) == []
 
 
 def test_showinfo_pts_times_ignores_other_lines():

@@ -84,6 +84,23 @@ OVERLAY_TIME_INK_MIN = 150
 OVERLAY_TIME_PATTERN = re.compile(r"^(\d):(\d{2})\.(\d{3})\d?$")
 OVERLAY_TIME_PAUSE_LOOKBACK_SECONDS = 15.0
 OVERLAY_TIME_PAUSE_OCR_LIMIT = 24
+OVERLAY_PAUSE_LOOKBACK_SECONDS = 8.0
+OVERLAY_PAUSE_SAD_MAX = 40
+OVERLAY_PAUSE_HARVEST_FRAMES = 80
+OVERLAY_PAUSE_TICK_EARLY = 0.75
+OVERLAY_PAUSE_TICK_LATE = 1.35
+OVERLAY_DIGIT_CHROMA_MAX = 50
+OVERLAY_DIGIT_COLUMN_MIN = 2
+OVERLAY_DIGIT_PANEL_GAP = 16
+OVERLAY_DIGIT_GLYPH_GAP = 3
+OVERLAY_DIGIT_MIN_WIDTH = 4
+OVERLAY_DIGIT_MAX_WIDTH = 16
+OVERLAY_DIGIT_MIN_HEIGHT = 6
+OVERLAY_DIGIT_NORM_WIDTH = 10
+OVERLAY_DIGIT_NORM_HEIGHT = 14
+OVERLAY_DIGIT_MATCH_MAX = 40
+OVERLAY_DIGIT_MATCH_MARGIN = 15
+OVERLAY_CLOCK_DIGITS = 6
 PIT_LANE_CROP_X = 820
 PIT_LANE_CROP_Y = 70
 PIT_LANE_CROP_WIDTH = 280
@@ -229,6 +246,7 @@ RACE_COOLDOWN_KIND = "cool down"
 RACE_FINISH_GONE_SECONDS = 10.0
 RACE_FINISH_HOLD_MIN_EXCESS_MS = 3_000
 RACE_FINISH_REFINE_LOOKBACK_SECONDS = 25.0
+OVERLAY_FINISH_PADDING_SECONDS = 0.5
 RUNNING_LAP_CLOCK_STATES = frozenset({"long", "short", "mid"})
 
 RACE_DIGIT_TEMPLATE_ROWS = {
@@ -976,6 +994,38 @@ def timer_hot_lap_brackets(timer_samples, flying_brackets, digit_samples):
     ]
 
 
+def overlay_gone_finish_brackets(timer_samples, digit_samples):
+    """Return (last_running, first_gone) when a hot lap ends because the HUD leaves.
+
+    Session time can run out on a flying lap. The tower digit drops while the
+    lap clock is still going. Once that clock shows a minute, it can leave at
+    the line and stay away, instead of restarting into another lap.
+    """
+    brackets = []
+    has_minute_clock = False
+    last_running = None
+    departed = None
+    paired = zip(timer_samples, digit_samples, strict=True)
+    for (time_seconds, state), (_digit_time, digit) in paired:
+        if state in RUNNING_LAP_CLOCK_STATES:
+            absence = None if departed is None else time_seconds - departed
+            if absence is not None and absence >= RACE_FINISH_GONE_SECONDS:
+                brackets.append((last_running, departed))
+                has_minute_clock = False
+            departed = None
+            if digit is not None or state == "short":
+                has_minute_clock = False
+            elif state == "long":
+                has_minute_clock = True
+            last_running = time_seconds
+            continue
+        if has_minute_clock and last_running is not None and departed is None:
+            departed = time_seconds
+    if departed is not None and last_running is not None:
+        brackets.append((last_running, departed))
+    return brackets
+
+
 def opening_out_lap_digit(digit_samples, garage_brackets):
     """Return the first lap digit before any garage exit, or None.
 
@@ -1030,24 +1080,28 @@ def _next_event_time(events, index, kinds):
     return None
 
 
-def lap_events(flying_starts, garage_exits, in_lap_starts):
-    kind_order = {"out": 0, "hot": 1, "in": 2}
+def lap_events(flying_starts, garage_exits, in_lap_starts, finish_times=()):
+    kind_order = {"out": 0, "hot": 1, "in": 2, "finish": 3}
     events = [(start, "out") for start in garage_exits]
     events.extend((start, "hot") for start in flying_starts)
     events.extend((start, "in") for start in in_lap_starts)
+    events.extend((start, "finish") for start in finish_times)
     events.sort(key=lambda item: (item[0], kind_order[item[1]]))
     return events
 
 
-def hot_lap_spans(flying_starts, garage_exits, in_lap_starts):
+def hot_lap_spans(flying_starts, garage_exits, in_lap_starts, finish_times=()):
     """Return (start_seconds, end_seconds, video_milliseconds) for each finished hot lap."""
-    events = lap_events(flying_starts, garage_exits, in_lap_starts)
+    events = lap_events(flying_starts, garage_exits, in_lap_starts, finish_times)
     spans = []
     for index, (time_seconds, kind) in enumerate(events):
         if kind != "hot":
             continue
-        end = _next_event_time(events, index, {"hot", "in"})
+        end = _next_event_time(events, index, {"hot", "in", "finish"})
         if end is None:
+            continue
+        if ends_at_overlay_finish(end, finish_times):
+            spans.append((time_seconds, end, None))
             continue
         duration_ms = int(round(end * 1000)) - int(round(time_seconds * 1000))
         if duration_ms <= 0:
@@ -1179,9 +1233,9 @@ def choose_official_hot_lap_time(ocr_texts, video_ms, allow_held=True):
     return None
 
 
-def classify_finished_laps(flying_starts, garage_exits, in_lap_starts):
+def classify_finished_laps(flying_starts, garage_exits, in_lap_starts, finish_times=()):
     """Return (label, start_seconds) for finished out laps, hot laps, and in laps."""
-    events = lap_events(flying_starts, garage_exits, in_lap_starts)
+    events = lap_events(flying_starts, garage_exits, in_lap_starts, finish_times)
     lines = []
     for index, (time_seconds, kind) in enumerate(events):
         if kind == "out":
@@ -1192,8 +1246,13 @@ def classify_finished_laps(flying_starts, garage_exits, in_lap_starts):
         if kind == "in":
             lines.append(("in lap", time_seconds))
             continue
-        end = _next_event_time(events, index, {"hot", "in"})
+        if kind != "hot":
+            continue
+        end = _next_event_time(events, index, {"hot", "in", "finish"})
         if end is None:
+            continue
+        if ends_at_overlay_finish(end, finish_times):
+            lines.append((None, time_seconds))
             continue
         duration_ms = int(round(end * 1000)) - int(round(time_seconds * 1000))
         if duration_ms <= 0:
@@ -1607,6 +1666,242 @@ def overlay_time_texts(raw_frames, crop, tesseract_path, limit=OVERLAY_TIME_OCR_
     return [ocr_overlay_time(image, tesseract_path) for image in chosen]
 
 
+def overlay_digit_mask(bgr):
+    """White lap-time digits, with the panel to their right removed."""
+    blue, green, red = cv2.split(bgr)
+    peak = np.maximum(np.maximum(red, green), blue).astype(np.int16)
+    floor = np.minimum(np.minimum(red, green), blue).astype(np.int16)
+    mask = ((peak > OVERLAY_TIME_THRESHOLD) & ((peak - floor) < OVERLAY_DIGIT_CHROMA_MAX)).copy()
+    columns = mask.sum(axis=0)
+    seen = False
+    gap = 0
+    last = 0
+    for index, count in enumerate(columns):
+        if count >= OVERLAY_DIGIT_COLUMN_MIN:
+            seen = True
+            last = index
+            gap = 0
+            continue
+        if not seen:
+            continue
+        gap += 1
+        if gap > OVERLAY_DIGIT_PANEL_GAP:
+            mask[:, last + 1:] = False
+            break
+    return mask
+
+
+def digit_mask_difference(left, right):
+    return int(np.logical_xor(left, right).sum())
+
+
+def stable_frame_spans(sads, sad_max, hold_frames):
+    """Return inclusive frame spans where successive masks stay within sad_max.
+
+    `sads[i]` is the difference between frame i and frame i + 1. A span is kept
+    when it covers at least hold_frames.
+    """
+    spans = []
+    run_start = None
+    last_frame = len(sads)
+
+    def close(end_frame):
+        nonlocal run_start
+        if run_start is None:
+            return
+        if end_frame - run_start + 1 >= hold_frames:
+            spans.append((run_start, end_frame))
+        run_start = None
+
+    for index, sad in enumerate(sads):
+        if sad <= sad_max:
+            if run_start is None:
+                run_start = index
+            continue
+        close(index)
+    close(last_frame)
+    return spans
+
+
+def harvest_is_ticking(sads, first, pause_start, sad_max, hold_frames):
+    region = sads[first:pause_start]
+    changes = sum(sad > sad_max for sad in region)
+    return changes >= hold_frames
+
+
+def clock_tick_bounds(frame_step_ms):
+    return frame_step_ms * OVERLAY_PAUSE_TICK_EARLY, frame_step_ms * OVERLAY_PAUSE_TICK_LATE
+
+
+def is_one_frame_clock_tick(previous_ms, current_ms, low_ms, high_ms):
+    if previous_ms is None or current_ms is None:
+        return False
+    delta = current_ms - previous_ms
+    return low_ms <= delta <= high_ms
+
+
+def clock_glyph_patches(mask):
+    columns = mask.sum(axis=0)
+    spans = []
+    start = None
+    gap = 0
+    last = None
+    for index, count in enumerate(columns):
+        if count >= OVERLAY_DIGIT_COLUMN_MIN:
+            if start is None:
+                start = index
+            last = index
+            gap = 0
+            continue
+        if start is None:
+            continue
+        gap += 1
+        if gap >= OVERLAY_DIGIT_GLYPH_GAP:
+            spans.append((start, last + 1))
+            start = None
+    if start is not None:
+        spans.append((start, last + 1))
+    patches = []
+    for left, right in spans:
+        width = right - left
+        if width < OVERLAY_DIGIT_MIN_WIDTH or width > OVERLAY_DIGIT_MAX_WIDTH:
+            continue
+        patch = mask[:, left:right]
+        rows = np.where(patch.any(axis=1))[0]
+        if len(rows) < OVERLAY_DIGIT_MIN_HEIGHT:
+            continue
+        patches.append(patch[int(rows.min()):int(rows.max()) + 1])
+    return patches
+
+
+def normalize_clock_glyph(patch):
+    image = patch.astype(np.uint8) * 255
+    size = (OVERLAY_DIGIT_NORM_WIDTH, OVERLAY_DIGIT_NORM_HEIGHT)
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def overlay_clock_from_digits(digits):
+    if len(digits) != OVERLAY_CLOCK_DIGITS:
+        return None
+    text = f"{digits[0]}:{digits[1]}{digits[2]}.{digits[3]}{digits[4]}{digits[5]}"
+    if parse_overlay_clock(text) is None:
+        return None
+    return text
+
+
+def read_clock_from_glyphs(patches, templates):
+    """Read six lap-time digits by nearest glyph template.
+
+    `templates` maps a digit character to its average normalised patch.
+    """
+    if len(patches) != OVERLAY_CLOCK_DIGITS or len(templates) < 2:
+        return None
+    digits = []
+    for patch in patches:
+        sample = normalize_clock_glyph(patch)
+        scores = sorted(
+            (float(np.abs(sample - average).mean()), character)
+            for character, average in templates.items()
+        )
+        best_distance, best_digit = scores[0]
+        second_distance = scores[1][0]
+        if best_distance > OVERLAY_DIGIT_MATCH_MAX:
+            return None
+        if second_distance - best_distance < OVERLAY_DIGIT_MATCH_MARGIN:
+            return None
+        digits.append(best_digit)
+    return overlay_clock_from_digits(digits)
+
+
+def clock_digit_templates(frames, masks, times, pause_start, tesseract_path):
+    first = max(0, pause_start - OVERLAY_PAUSE_HARVEST_FRAMES)
+    if pause_start - first < 2:
+        return None
+    steps = [
+        (times[index + 1] - times[index]) * 1000
+        for index in range(first, pause_start - 1)
+        if times[index + 1] > times[index]
+    ]
+    if not steps:
+        return None
+    low_ms, high_ms = clock_tick_bounds(statistics.median(steps))
+    buckets = {}
+    previous_ms = None
+    for index in range(first, pause_start):
+        parsed = parse_overlay_clock(ocr_overlay_time(frames[index], tesseract_path))
+        if not is_one_frame_clock_tick(previous_ms, parsed, low_ms, high_ms):
+            previous_ms = parsed if parsed is not None else previous_ms
+            continue
+        previous_ms = parsed
+        digits = [character for character in overlay_clock_text(parsed) if character.isdigit()]
+        patches = clock_glyph_patches(masks[index])
+        if len(patches) != len(digits):
+            continue
+        for digit, patch in zip(digits, patches, strict=True):
+            buckets.setdefault(digit, []).append(normalize_clock_glyph(patch))
+    if len(buckets) < 2:
+        return None
+    return {digit: np.mean(patches, axis=0) for digit, patches in buckets.items()}
+
+
+def read_paused_overlay_time(video_path, crop, end_seconds, tesseract_path):
+    """Return the lap time the tower holds until the clock disappears.
+
+    After the line the tower stops on the official time and stays on it until
+    the block goes. A flash during that hold is not the clock advancing.
+    Digit shapes come from the lap before the hold.
+    """
+    start = max(0.0, end_seconds - OVERLAY_PAUSE_LOOKBACK_SECONDS)
+    raw_frames, times = read_span_crop(video_path, crop, start, end_seconds)
+    if len(raw_frames) <= LAP_DIGIT_HOLD_FRAMES:
+        return None
+    width, height, _, _ = crop
+    frames = []
+    for data in raw_frames:
+        frames.append(np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3)).copy())
+    masks = [overlay_digit_mask(frame) for frame in frames]
+    sads = [digit_mask_difference(left, right) for left, right in zip(masks, masks[1:])]
+    spans = stable_frame_spans(sads, OVERLAY_PAUSE_SAD_MAX, LAP_DIGIT_HOLD_FRAMES)
+    for pause_start, pause_end in reversed(spans):
+        harvest_start = max(0, pause_start - OVERLAY_PAUSE_HARVEST_FRAMES)
+        if not harvest_is_ticking(sads, harvest_start, pause_start, OVERLAY_PAUSE_SAD_MAX, LAP_DIGIT_HOLD_FRAMES):
+            continue
+        templates = clock_digit_templates(frames, masks, times, pause_start, tesseract_path)
+        if templates is None:
+            continue
+        reading = read_clock_from_glyphs(clock_glyph_patches(masks[pause_end]), templates)
+        if reading is not None:
+            return reading
+    return None
+
+
+def ends_at_overlay_finish(end_seconds, finish_times):
+    return any(abs(end_seconds - finish) <= LAP_TIME_MATCH_EPSILON_SECONDS for finish in finish_times)
+
+
+def hot_lap_overlay_label(
+    video_path, crop, end_seconds, video_ms, tesseract_path, allow_held, match_ms, lookback_seconds, finish_times,
+):
+    if ends_at_overlay_finish(end_seconds, finish_times):
+        return read_paused_overlay_time(video_path, crop, end_seconds, tesseract_path)
+    return official_hot_lap_label(
+        video_path, crop, end_seconds, video_ms, tesseract_path, allow_held, match_ms, lookback_seconds,
+    )
+
+
+def apply_overlay_labels(entries, labels):
+    """Use a tower reading when one exists. A missing finish time is not the wall gap."""
+    merged = []
+    for label, start in entries:
+        if start in labels:
+            merged.append((labels[start], start))
+            continue
+        if label is None:
+            continue
+        merged.append((label, start))
+    return merged
+
+
 def official_hot_lap_label(
     video_path,
     crop,
@@ -1639,6 +1934,7 @@ def with_overlay_hot_lap_times(
     unheld_starts=(),
     match_ms_by_start=None,
     lookback_by_start=None,
+    finish_times=(),
 ):
     """Replace each span's label with the overlay lap time read at its end.
 
@@ -1653,15 +1949,16 @@ def with_overlay_hot_lap_times(
     jobs = [
         lambda start=start, end=end, video_ms=video_ms: (
             start,
-            official_hot_lap_label(
+            hot_lap_overlay_label(
                 video_path,
                 crop,
                 end,
                 video_ms,
                 tesseract_path,
                 start not in unheld_starts,
-                match_ms=match_ms_by_start.get(start),
-                lookback_seconds=lookback_by_start.get(start, OVERLAY_TIME_LOOKBACK_SECONDS),
+                match_ms_by_start.get(start),
+                lookback_by_start.get(start, OVERLAY_TIME_LOOKBACK_SECONDS),
+                finish_times,
             ),
         )
         for start, end, video_ms in spans
@@ -1671,7 +1968,7 @@ def with_overlay_hot_lap_times(
         for start, label in map_refinements(jobs, progress, "Reading lap times")
         if label is not None
     }
-    return [(labels.get(start, label), start) for label, start in entries]
+    return apply_overlay_labels(entries, labels)
 
 
 def in_lap_in_bracket(video_path, bracket, crop):
@@ -2444,6 +2741,29 @@ class RaceFinish(NamedTuple):
     cool_down: float
 
 
+def refine_overlay_finish(video_path, bracket, crop):
+    start, end = bracket
+    if end <= start:
+        return None
+    raw_frames, times = read_span_crop(
+        video_path, crop, start, end + OVERLAY_FINISH_PADDING_SECONDS,
+    )
+    states = timer_states_from_raw(raw_frames, crop)
+    finish = race_finish(zip(times, states, strict=True))
+    if finish is None:
+        return start
+    return finish.lap_end
+
+
+def overlay_finish_times(video_path, timer_samples, digit_samples, timer_crop, duration, progress):
+    brackets = overlay_gone_finish_brackets(timer_samples, digit_samples)
+    jobs = [
+        lambda bracket=bracket: refine_overlay_finish(video_path, bracket, timer_crop)
+        for bracket in brackets
+    ]
+    return kept_times(map_refinements(jobs, progress, "Finding the finish"), duration)
+
+
 def race_finish(frames):
     """Return when the final lap's clock last ran and when it was first gone.
 
@@ -2649,9 +2969,19 @@ def index_lap_session(video_path, progress=None):
     flying_starts = kept_times(digit_flying + timer_flying, samples.duration)
     garage_exits = kept_times(opening_exits + garage_exits, samples.duration)
     in_laps = kept_times(digit_in_laps + in_laps, samples.duration)
-    entries = classify_finished_laps(flying_starts, garage_exits, in_laps)
-    spans = hot_lap_spans(flying_starts, garage_exits, in_laps)
-    entries = with_overlay_hot_lap_times(video_path, entries, spans, samples.overlay_crop, progress)
+    finish_times = overlay_finish_times(
+        video_path,
+        samples.timer_samples,
+        samples.digit_samples,
+        samples.timer_crop,
+        samples.duration,
+        progress,
+    )
+    entries = classify_finished_laps(flying_starts, garage_exits, in_laps, finish_times)
+    spans = hot_lap_spans(flying_starts, garage_exits, in_laps, finish_times)
+    entries = with_overlay_hot_lap_times(
+        video_path, entries, spans, samples.overlay_crop, progress, finish_times=finish_times,
+    )
     return flying_starts, format_lap_report(entries)
 
 
