@@ -1,6 +1,6 @@
-# Video split-screen tool
+# F1 race toolkit
 
-Scripts that turn two F1 race recordings into one 1920×1080 side-by-side video.
+Scripts for comparing F1 race recordings: sync search, side-by-side encode, and lap-time plots.
 
 Coding practices: `.cursor/rules/coding-practices.mdc` (attached when editing Python or shell).
 

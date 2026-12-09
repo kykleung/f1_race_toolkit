@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues in `kykleung/video_split_screen_tool`. Use the `gh` CLI for all operations.
+Issues and specs for this repo live as GitHub issues in `kykleung/f1_race_toolkit`. Use the `gh` CLI for all operations.
 
 ## Conventions
 
