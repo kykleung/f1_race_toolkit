@@ -994,6 +994,55 @@ def test_index_race_laps_rejects_a_qualifying_recording(monkeypatch):
         search.index_race_laps("quali.mp4")
 
 
+def test_parse_penalty_seconds_accepts_three_five_ten_and_longer_badges():
+    assert search.parse_penalty_seconds("3s") == 3
+    assert search.parse_penalty_seconds("5s") == 5
+    assert search.parse_penalty_seconds("10s") == 10
+    assert search.parse_penalty_seconds("15s") == 15
+    assert search.parse_penalty_seconds(" 10S ") == 10
+    assert search.parse_penalty_seconds("210s") is None
+    assert search.parse_penalty_seconds("10") is None
+    assert search.parse_penalty_seconds("") is None
+
+
+def _tower_frame(player_flag=False, other_flag=False):
+    frame = np.full((search.TOWER_PENALTY_CROP_HEIGHT, search.TOWER_PENALTY_CROP_WIDTH, 3), 128, dtype=np.uint8)
+    frame[40:52, 30:42] = 255
+    frame[40:52, 50:62] = 255
+    for offset in range(6):
+        frame[100:102, 20 + (offset * 12):23 + (offset * 12)] = 255
+
+    def paint_flag(top):
+        flag = np.full((20, 36, 3), 255, dtype=np.uint8)
+        for row in range(20):
+            cut = int(row * 36 / 20)
+            flag[row, :cut] = 0
+        frame[top:top + 20, 150:186] = flag
+
+    if other_flag:
+        paint_flag(36)
+    if player_flag:
+        paint_flag(92)
+    return frame
+
+
+def test_player_penalty_reads_a_three_second_badge_on_the_player_row():
+    frame = _tower_frame(player_flag=True, other_flag=True)
+    assert search.player_penalty_seconds(frame, read_text=lambda _image: "3s") == 3
+
+
+def test_player_penalty_ignores_a_badge_on_another_drivers_row():
+    frame = _tower_frame(player_flag=False, other_flag=True)
+    assert search.player_penalty_seconds(frame, read_text=lambda _image: "10s") == 0
+
+
+def test_player_penalty_is_unknown_when_the_player_row_is_missing():
+    frame = np.full((search.TOWER_PENALTY_CROP_HEIGHT, search.TOWER_PENALTY_CROP_WIDTH, 3), 128, dtype=np.uint8)
+    frame[40:52, 30:42] = 255
+    frame[40:52, 50:62] = 255
+    assert search.player_penalty_seconds(frame, read_text=lambda _image: "10s") is None
+
+
 def test_index_race_from_samples_builds_starts_and_report_from_rows(monkeypatch):
     rows = [
         ("formation", "", 10.0, 20.0),

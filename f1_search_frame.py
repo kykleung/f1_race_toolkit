@@ -110,6 +110,30 @@ PIT_LANE_SCALE = 3
 PIT_LANE_SAMPLE_STEP_SECONDS = 2.0
 PIT_LANE_LABEL = "PITLANE"
 PIT_LANE_OCR_WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789. "
+TOWER_PENALTY_CROP_X = 400
+TOWER_PENALTY_CROP_Y = 140
+TOWER_PENALTY_CROP_WIDTH = 280
+TOWER_PENALTY_CROP_HEIGHT = 300
+TOWER_INTERVAL_WIDTH = 100
+TOWER_PENALTY_INK = 150
+TOWER_ROW_SPLIT_PX = 14
+TOWER_ICON_MIN_HEIGHT = 18
+TOWER_DIGIT_MIN_HEIGHT = 9
+TOWER_DASH_MAX_HEIGHT = 4
+TOWER_DASH_MIN_COUNT = 5
+TOWER_FLAG_MIN_WIDTH = 26
+TOWER_FLAG_MAX_WIDTH = 55
+TOWER_FLAG_MIN_HEIGHT = 14
+TOWER_FLAG_MAX_HEIGHT = 32
+TOWER_FLAG_BRIGHT = 200
+TOWER_FLAG_DARK = 45
+TOWER_FLAG_BRIGHT_MIN = 0.28
+TOWER_FLAG_DARK_MIN = 0.35
+TOWER_FLAG_ROW_SLOP_PX = 18
+TOWER_PENALTY_TEXT_WIDTH = 72
+TOWER_PENALTY_TEXT_PAD_PX = 6
+TOWER_PENALTY_OCR_SCALE = 5
+PENALTY_SECONDS_PATTERN = re.compile(r"^(\d{1,2})s$", re.IGNORECASE)
 RACE_PAUSE_EXCESS_MS = 8_000
 RACE_PAUSE_PAIR_TOLERANCE_MS = 5_000
 RACE_PAUSE_MAX_FASTER_MS = 3_000
@@ -1606,6 +1630,180 @@ def pit_lane_sample_times(start_seconds, end_seconds, step_seconds=PIT_LANE_SAMP
     if not times or times[-1] < end_seconds:
         times.append(float(end_seconds))
     return tuple(times)
+
+
+def tower_penalty_crop_for_frame(frame_width, frame_height):
+    x, y, width, height = scale_reference_box(
+        TOWER_PENALTY_CROP_X,
+        TOWER_PENALTY_CROP_Y,
+        TOWER_PENALTY_CROP_WIDTH,
+        TOWER_PENALTY_CROP_HEIGHT,
+        frame_width,
+        frame_height,
+    )
+    return even_length(width), even_length(height), x, y
+
+
+def parse_penalty_seconds(text):
+    """Return the whole seconds in a tower badge such as 3s, 5s, 10s, or 15s."""
+    match = PENALTY_SECONDS_PATTERN.fullmatch(text.strip())
+    if match is None:
+        return None
+    seconds = int(match.group(1))
+    if seconds <= 0:
+        return None
+    return seconds
+
+
+def _interval_rows(gray):
+    white = (gray > TOWER_PENALTY_INK).astype(np.uint8)
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(white, connectivity=8)
+    components = []
+    for index in range(1, count):
+        _x, y, _width, height, area = (int(value) for value in stats[index])
+        if area < 3 or height >= TOWER_ICON_MIN_HEIGHT:
+            continue
+        components.append((y, height))
+    components.sort()
+    rows = []
+    for y, height in components:
+        if not rows or y - rows[-1][0][0] > TOWER_ROW_SPLIT_PX:
+            rows.append([(y, height)])
+            continue
+        rows[-1].append((y, height))
+    return rows
+
+
+def _player_row_span(rows):
+    best = None
+    for group in rows:
+        dash_count = sum(1 for _y, height in group if height <= TOWER_DASH_MAX_HEIGHT)
+        digit_count = sum(1 for _y, height in group if height >= TOWER_DIGIT_MIN_HEIGHT)
+        if dash_count < TOWER_DASH_MIN_COUNT or digit_count:
+            continue
+        y0 = min(y for y, _height in group)
+        y1 = max(y + height for y, height in group)
+        if best is None or dash_count > best[0]:
+            best = (dash_count, y0, y1)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _penalty_flags(gray, min_x):
+    dark = (gray < TOWER_FLAG_DARK).astype(np.uint8)
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    flags = []
+    for index in range(1, count):
+        x, y, width, height, _area = (int(value) for value in stats[index])
+        if x < min_x:
+            continue
+        if width < TOWER_FLAG_MIN_WIDTH or width > TOWER_FLAG_MAX_WIDTH:
+            continue
+        if height < TOWER_FLAG_MIN_HEIGHT or height > TOWER_FLAG_MAX_HEIGHT:
+            continue
+        roi = gray[y:y + height, x:x + width]
+        bright_fraction = float((roi > TOWER_FLAG_BRIGHT).mean())
+        dark_fraction = float((roi < TOWER_FLAG_DARK).mean())
+        if bright_fraction < TOWER_FLAG_BRIGHT_MIN or dark_fraction < TOWER_FLAG_DARK_MIN:
+            continue
+        flags.append((x, y, width, height))
+    return flags
+
+
+def _clip_box(image, x0, y0, x1, y1):
+    height, width = image.shape[:2]
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    x1 = min(width, x1)
+    y1 = min(height, y1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return image[y0:y1, x0:x1]
+
+
+def ocr_penalty_text(bgr, tesseract_path):
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    _threshold, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if float((ink > 0).mean()) < 0.5:
+        ink = 255 - ink
+    scaled = cv2.resize(
+        ink, None,
+        fx=TOWER_PENALTY_OCR_SCALE, fy=TOWER_PENALTY_OCR_SCALE, interpolation=cv2.INTER_CUBIC,
+    )
+    padded = cv2.copyMakeBorder(scaled, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
+    ok, encoded = cv2.imencode(".png", padded)
+    if not ok:
+        return ""
+    result = subprocess.run(
+        [
+            tesseract_path, "stdin", "stdout", "--psm", "7", "--oem", "1",
+            "-c", "tessedit_char_whitelist=0123456789sS",
+        ],
+        input=encoded.tobytes(), capture_output=True, check=False,
+    )
+    return "".join(result.stdout.decode("utf-8", errors="replace").split())
+
+
+def player_penalty_seconds(bgr, read_text=None):
+    """Return the penalty on the player's tower row.
+
+    The player's interval is the dotted row. Other rows show a signed gap, so a
+    badge beside another driver is ignored. None means the player row was not
+    readable. 0 means that row is visible and has no penalty badge.
+    """
+    if bgr.size == 0:
+        return None
+    interval_width = max(1, int(round(bgr.shape[1] * TOWER_INTERVAL_WIDTH / TOWER_PENALTY_CROP_WIDTH)))
+    interval_width = min(interval_width, bgr.shape[1])
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    player = _player_row_span(_interval_rows(gray[:, :interval_width]))
+    if player is None:
+        return None
+    if read_text is None:
+        tesseract_path = shutil.which("tesseract")
+        read_text = (
+            (lambda image, path=tesseract_path: ocr_penalty_text(image, path))
+            if tesseract_path is not None
+            else (lambda _image: "")
+        )
+    amounts = []
+    saw_flag = False
+    y0, y1 = player
+    for x, y, width, height in _penalty_flags(gray, interval_width - TOWER_FLAG_ROW_SLOP_PX):
+        centre = y + (height / 2)
+        if centre < y0 - TOWER_FLAG_ROW_SLOP_PX or centre > y1 + TOWER_FLAG_ROW_SLOP_PX:
+            continue
+        saw_flag = True
+        text_box = _clip_box(
+            bgr,
+            x + width + 1,
+            y - TOWER_PENALTY_TEXT_PAD_PX,
+            x + width + 1 + TOWER_PENALTY_TEXT_WIDTH,
+            y + height + TOWER_PENALTY_TEXT_PAD_PX,
+        )
+        if text_box is None:
+            continue
+        seconds = parse_penalty_seconds(read_text(text_box))
+        if seconds is not None:
+            amounts.append(seconds)
+    if not saw_flag:
+        return 0
+    if not amounts:
+        return None
+    return sum(dict.fromkeys(amounts))
+
+
+def player_penalty_reader(video_path):
+    """Return a function that reads the player's outstanding penalty at one time."""
+    frame_width, frame_height, _duration = probe_video_geometry(video_path)
+    crop = tower_penalty_crop_for_frame(frame_width, frame_height)
+
+    def read(time_seconds, video=str(video_path), penalty_crop=crop):
+        frame = read_crop_at_time(video, penalty_crop, time_seconds)
+        return player_penalty_seconds(frame)
+
+    return read
 
 
 def pit_lane_visible_in_span(

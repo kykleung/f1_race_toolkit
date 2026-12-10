@@ -190,12 +190,14 @@ def test_build_lap_time_figure_overlays_multiple_series_and_pit_markers():
     keith = plotter.series_from_race_rows("keith", keith_rows)
 
     figure = plotter.build_lap_time_figure([jackey, keith])
-    assert len(figure.axes) == 2
-    ax_top, ax_bottom = figure.axes
+    assert len(figure.axes) == 3
+    ax_top, ax_bottom, gap_ax = figure.axes
     assert ax_top.get_ylim()[0] > ax_bottom.get_ylim()[1]
-    legend_labels = [text.get_text() for text in ax_bottom.get_legend().get_texts()]
+    assert gap_ax.get_ylabel() == plotter.GAP_AXIS_LABEL
+    legend_labels = [text.get_text() for text in ax_top.get_legend().get_texts()]
     assert "jackey" in legend_labels
     assert "keith" in legend_labels
+    assert plotter.gap_legend_label(jackey, keith) in legend_labels
     assert plotter.PIT_IN_LEGEND_LABEL in legend_labels
     assert plotter.PIT_OUT_LEGEND_LABEL in legend_labels
     assert [text.get_text() for text in ax_top.texts] == [
@@ -341,6 +343,141 @@ def test_run_rejects_invalid_arguments():
         plotter.run([])
     with pytest.raises(ValueError, match="positive"):
         plotter.run(["race.mp4"], pit_threshold_seconds=0.0)
+
+
+def _even_race_rows(last_time, last_seconds_label):
+    rows = []
+    start = 0.0
+    for lap_number in range(1, 5):
+        if lap_number < 4:
+            label = "1:20.000"
+            duration = 80.0
+        else:
+            label = last_seconds_label
+            duration = last_time
+        end = start + duration
+        rows.append(search.RaceLapRow(f"lap  {lap_number}", label, start, end))
+        start = end
+    return rows
+
+
+def test_unserved_penalty_keeps_the_penalized_time_and_adds_the_raw_lap():
+    series = plotter.series_from_race_rows(
+        "jackey",
+        _even_race_rows(90.0, "1:30.000"),
+        player_penalty_at=lambda _time: 10,
+    )
+    last = series.laps[-1]
+    assert last.time_seconds == pytest.approx(90.0)
+    assert last.time_without_penalty == pytest.approx(80.0)
+    assert all(lap.time_without_penalty is None for lap in series.laps[:-1])
+
+
+def test_three_second_penalty_is_a_second_point_on_that_lap():
+    series = plotter.series_from_race_rows(
+        "jackey",
+        _even_race_rows(83.0, "1:23.000"),
+        player_penalty_at=lambda _time: 3,
+    )
+    last = series.laps[-1]
+    assert last.time_seconds == pytest.approx(83.0)
+    assert last.time_without_penalty == pytest.approx(80.0)
+
+
+def test_final_lap_penalty_is_added_when_the_stored_time_is_the_raw_lap():
+    series = plotter.series_from_race_rows(
+        "jackey",
+        _even_race_rows(80.0, "1:20.000"),
+        player_penalty_at=lambda _time: 5,
+    )
+    last = series.laps[-1]
+    assert last.time_seconds == pytest.approx(85.0)
+    assert last.time_without_penalty == pytest.approx(80.0)
+
+
+def test_penalty_served_in_the_pit_is_taken_off_the_pit_lap_only():
+    rows = []
+    start = 0.0
+    durations = (80.0, 80.0, 80.0, 100.0, 80.0, 80.0)
+    for lap_number, duration in enumerate(durations, start=1):
+        label_seconds = int(duration)
+        rows.append(search.RaceLapRow(f"lap  {lap_number}", f"1:{label_seconds - 60:02d}.000", start, start + duration))
+        start += duration
+
+    def read(time_seconds):
+        return 10 if time_seconds < 240.0 else 0
+
+    series = plotter.series_from_race_rows("jackey", rows, player_penalty_at=read)
+    pit_out = series.laps[3]
+    assert pit_out.pit_role == "out"
+    assert pit_out.time_seconds == pytest.approx(100.0)
+    assert pit_out.time_without_penalty == pytest.approx(90.0)
+    assert series.laps[-1].time_without_penalty is None
+
+
+def test_build_lap_time_figure_marks_the_lap_before_and_after_a_penalty():
+    series = plotter.series_from_race_rows(
+        "jackey",
+        _even_race_rows(90.0, "1:30.000"),
+        pit_lane_visible=lambda _start, _end: False,
+        player_penalty_at=lambda _time: 10,
+    )
+    assert series.laps[-1].pit_role is None
+    figure = plotter.build_lap_time_figure([series])
+    ax = figure.axes[0]
+    assert [text.get_text() for text in ax.texts] == ["+10s"]
+    line = ax.lines[0]
+    assert list(line.get_xdata()) == [1, 2, 3, 4, 4]
+    assert list(line.get_ydata()) == pytest.approx([80.0, 80.0, 80.0, 80.0, 90.0])
+
+
+def test_format_time_gap_signs_and_rounds_tenths():
+    assert plotter.format_time_gap(0.0) == "0.0"
+    assert plotter.format_time_gap(2.5) == "+2.5"
+    assert plotter.format_time_gap(-3.04) == "-3.0"
+    assert plotter.format_time_gap(12.36) == "+12.4"
+    assert plotter.format_time_gap(-0.04) == "0.0"
+
+
+def _driver(label, times, raw_on=None):
+    raw_on = raw_on or {}
+    laps = tuple(
+        plotter.TimedLap(number, time_seconds, None, raw_on.get(number))
+        for number, time_seconds in enumerate(times, start=1)
+    )
+    return plotter.DriverSeries(label, laps)
+
+
+def test_race_time_gap_accumulates_shared_laps_and_stops_when_one_finishes():
+    jackey = _driver("jackey", [80.0, 80.0, 80.0])
+    keith = _driver("keith", [82.0, 81.0])
+    assert plotter.race_time_gap(jackey, keith) == (
+        (1, 2.0),
+        (2, 3.0),
+    )
+
+
+def test_race_time_gap_steps_through_a_penalty_on_that_lap():
+    jackey = _driver("jackey", [80.0, 90.0], raw_on={2: 80.0})
+    keith = _driver("keith", [82.0, 82.0])
+    assert plotter.race_time_gap(jackey, keith) == (
+        (1, 2.0),
+        (2, 4.0),
+        (2, -6.0),
+    )
+
+
+def test_build_lap_time_figure_draws_the_gap_on_the_right_axis():
+    jackey = _driver("jackey", [80.0, 80.0, 80.0])
+    keith = _driver("keith", [82.0, 81.0, 79.0])
+    figure = plotter.build_lap_time_figure([jackey, keith])
+    assert len(figure.axes) == 2
+    _lap_ax, gap_ax = figure.axes
+    assert gap_ax.get_ylabel() == plotter.GAP_AXIS_LABEL
+    gap_line = gap_ax.lines[0]
+    assert gap_line.get_label() == "keith - jackey"
+    assert list(gap_line.get_xdata()) == [1, 2, 3]
+    assert list(gap_line.get_ydata()) == pytest.approx([2.0, 3.0, 2.0])
 
 
 def test_main_parses_flags_and_calls_run(monkeypatch, tmp_path, capsys):
